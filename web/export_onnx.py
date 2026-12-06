@@ -164,7 +164,7 @@ def export_quality(weights: Path, path: Path, image: Path, k: int) -> dict:
                       input_names=["image"], output_names=["score"], external_data=False,
                       dynamic_shapes={"image": {0: n}})
     img = postprocess.rotate_k(cv2.imread(str(image)), k)
-    rois = postprocess.detect_obb(img, POST["roi_weights"], "cpu", POST["roi_conf"], POST["roi_max_side"],
+    rois = postprocess.detect_obb(img, repo_path(POST["roi_weights"]), "cpu", POST["roi_conf"], POST["roi_max_side"],
                                   POST["roi_imgsz"], name="ROI")
     tiles, _ = section_tiles(img, rois, POST.get("quality_sections", 5), ckpt["max_side"], size, mode_of(ckpt),
                              ckpt.get("letterbox", True))

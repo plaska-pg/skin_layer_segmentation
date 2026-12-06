@@ -17,6 +17,8 @@ BASE_CONFIG_PATH = Path(os.environ.get("SKIN_SEG_CONFIG") or REPO_ROOT / "base_c
 
 def repo_path(p) -> str:
     """p as given if absolute or present relative to the cwd, else relative to the repo root."""
+    if not Path(p).is_absolute():
+        p = str(p).replace("\\", "/")  # Windows-style relative paths also work on Linux (GitHub Pages build)
     p = Path(p)
     return str(p if p.is_absolute() or p.exists() else REPO_ROOT / p)
 
