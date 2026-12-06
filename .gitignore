@@ -1,5 +1,4 @@
 
-# mostly for running at infrence, we use models in the models folder. The other folders are for training models and runs in that dev pipeline. not needed.
 .venv/
 __pycache__/
 runs/
@@ -22,3 +21,5 @@ calibrations/*.IQC
 sssshhhhh.md
 *.tiff
 predicted_*/
+!web/example/*.tif
+!web/example/predicted_example/

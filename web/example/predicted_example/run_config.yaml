@@ -1,0 +1,59 @@
+run:
+  created_at: '2026-12-06T12:50:44.730368-05:00'
+  source: C:\Users\plas.ka\skin_layer_segmentation\web\example
+  output: C:\Users\plas.ka\skin_layer_segmentation\web\example\predicted_example
+  image_count: 2
+  device: cuda
+  model_class_names:
+  - SC
+  - Epidermis
+  - gland
+  base_config_path: C:\Users\plas.ka\skin_layer_segmentation\base_config.yaml
+parameters:
+  weights: models\all_20261204_1826_semseg_best.pt
+  source: C:\Users\plas.ka\skin_layer_segmentation\web\example
+  out: null
+  device: auto
+  um_per_px: 0.2577
+  reference_um_per_px: 0.645
+  tile: 1024
+  tta: none
+  work_um_per_px: 0.4
+  no_postprocess: false
+  no_labels: false
+  resume: false
+  reprocess: false
+  csv_out: null
+  limit: null
+  workers: 1
+resolved:
+  weights: C:\Users\plas.ka\skin_layer_segmentation\models\all_20261204_1826_semseg_best.pt
+  csv_output: C:\Users\plas.ka\skin_layer_segmentation\web\example\predicted_example\_results.csv
+  reference_um_per_px: 0.645
+  postprocess: true
+  sc_erod_dil_kernel_size_um: 5
+  epidermal_erod_dil_kernel_size_um: 12
+  gland_erod_dil_kernel_size_um: 10
+  sc_epidermis_contact_enabled: true
+  sc_epidermis_contact_gap_um: 5
+  lateral_clip_frac: 0.05
+  follicle_enabled: true
+  follicle_weights: C:\Users\plas.ka\skin_layer_segmentation\models\all_20261202_1405_follicle_det_best.pt
+  follicle_conf: 0.3
+  follicle_padding_um: 50
+  follicle_mask_frac: 1.0
+  roi_enabled: true
+  roi_weights: C:\Users\plas.ka\skin_layer_segmentation\models\all_20261204_1826_roi_det_best.pt
+  roi_conf: 0.3
+  quality_enabled: true
+  quality_weights: C:\Users\plas.ka\skin_layer_segmentation\models\all_20261204_1826_qual_best.pt
+  quality_sections: 5
+  input_files:
+  - file: mde101f.svs.tif
+    um_per_px: 0.2577
+    processed_um_per_px: 0.4
+    inference_scale: 0.3995348837209302
+  - file: mde103f.svs.tif
+    um_per_px: 0.2577
+    processed_um_per_px: 0.4
+    inference_scale: 0.3995348837209302

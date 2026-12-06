@@ -1,0 +1,3 @@
+folder name,file name,date,SC mean height,SC area,Epidermal mean height,Epidermal area,EDJ tortuosity,quality,num_glands,total_sebocyte_um2,total_tissue_um2,edited,processed_um_per_px
+example,mde101f.svs,2024-09-06,15.06,14818.79,39.71,40554.64,1.3,2.932,3,42768.42,2394844.62,,0.4
+example,mde103f.svs,2024-09-06,13.25,12556.75,36.75,31914.24,1.07,2.898,2,86949.23,1421284.5,,0.4
