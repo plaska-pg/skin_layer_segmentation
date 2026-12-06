@@ -182,7 +182,7 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")  # torch.onnx prints emoji; cp1252 consoles crash on them
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", default="runs/web/seg", help="output path without extension")
-    ap.add_argument("--image", default="web/example/review_cache/mde101f.svs.jpg", help="image for the parity check")
+    ap.add_argument("--image", default="web/example/mde101f.svs.jpg", help="image for the parity check")
     ap.add_argument("--um-per-px", type=float, default=0.8077, help="of --image")
     args = ap.parse_args()
 

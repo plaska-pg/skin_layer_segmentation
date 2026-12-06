@@ -1,8 +1,8 @@
 // Browser version of interface/app.py: Run / Review / Results with a working folder (File System Access API).
 // Segmentation: port of predict.predict_mask (resize to the model's um/px, overlapping tiles cross-faded with a
 // linear ramp, bilinear upsampling of probabilities, argmax). Measuring and the Review editor's merge / cut /
-// re-measure run postprocess.py & co. in Pyodide workers (worker.js); the editor is interface/seg_editor.js.
-import mountEditor from "../interface/seg_editor.js?v=dev";
+// re-measure run postprocess.py & co. in Pyodide workers (worker.js); the editor is seg_editor.js.
+import mountEditor from "./seg_editor.js?v=dev";
 import { pyRound, workSize } from "./imaging.js?v=dev";
 import { canCopyTiff, isSvs, openSvs, readSvsScaled, TiffWriter } from "./svs.js?v=dev";
 
@@ -764,7 +764,9 @@ async function showLastRun(outs, warnings) {
 }
 
 // ---------------------------------------------------------------- Run page viewer: the example, a live run, the last run
-const EXAMPLE_DIR = "example/";
+// the example is a working folder shipped with the site: source images + predict.py's output in predicted_example/
+const EXAMPLE_DIR = "example/", EXAMPLE_PRED = "predicted_example";
+const exampleUrl = (path) => `${EXAMPLE_DIR}${path.split("/").map(encodeURIComponent).join("/")}?v=${VERSION}`;
 // colours of measurement.CLASS_COLORS / EDJ_COLOR (BGR there) so each card matches its overlay in the image
 const VIEW_METRICS = [["SC mean height", "SC thickness", "\u00b5m", "#e8a13a"],
   ["Epidermal mean height", "Epidermis thickness", "\u00b5m", "#3E5191"], ["EDJ tortuosity", "EDJ tortuosity", "", "#000000"],
@@ -780,18 +782,18 @@ function runItem(dir, path, stem, row, label) {
 }
 
 async function loadExample() {
-  const r = await fetch(`${EXAMPLE_DIR}_results.csv?v=${VERSION}`);
+  const r = await fetch(exampleUrl(`${EXAMPLE_PRED}/_results.csv`));
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   state.example = parseCsv(await r.text()).rows.filter((row) => row["file name"]).map((row) => {
     const stem = row["file name"];
     return { stem, row, label: stem, example: true,
-      src: async (view) => `${EXAMPLE_DIR}${encodeURIComponent(stem)}_${view}.jpg?v=${VERSION}` };
+      src: async (view) => exampleUrl(`${EXAMPLE_PRED}/${stem}_${view}.jpg`) };
   });
 }
 
 function showExample() {
   return showViewer(state.example ?? [], { badge: "Example", example: true, review: true, empty: "Loading the example...",
-    caption: "Two slides from the MDE study (Motic 40X, 0.2577 \u00b5m/px). Click the image to open it full size." });
+    caption: "Two slides from the MDE study (Motic 40X scans, downscaled). Click the image to open it full size." });
 }
 
 // read-only stand-in for a FileSystemDirectoryHandle over files shipped with the site, so Review can open the example
@@ -821,26 +823,29 @@ function urlFile(name, url) {
 
 let examplePredP = null;
 
-// the example as a predicted folder: web/example/files.json lists its files; the source slides aren't shipped,
-// only their size / date so review_cache's previews count as up to date
+// the example as a working folder: a static site can't list folders, so its files follow from _results.csv
+// (image stems) and run_config.yaml's input_files (source image names)
 function examplePred() {
   examplePredP ??= (async () => {
-    const r = await fetch(`${EXAMPLE_DIR}files.json?v=${VERSION}`);
-    if (!r.ok) throw new Error(`example files: HTTP ${r.status}`);
-    const m = await r.json(), tree = {};
-    for (const p of m.files) {
-      const parts = p.split("/");
-      let node = tree;
-      for (const d of parts.slice(0, -1)) node = node[d] ??= {};
-      node[parts.at(-1)] = urlFile(parts.at(-1), `${EXAMPLE_DIR}${parts.map(encodeURIComponent).join("/")}?v=${VERSION}`);
-    }
-    const build = (name, obj) => urlDir(name, Object.fromEntries(Object.entries(obj)
-      .map(([k, v]) => [k, v.kind === "file" ? v : build(k, v)])));
-    const dir = build(m.predicted, tree);
-    const sources = Object.fromEntries(Object.entries(m.sources).map(([name, s]) => [name,
-      { kind: "file", name, getFile: async () => ({ name, size: s.size, lastModified: s.last_modified }) }]));
-    return { path: `Example (${m.predicted})`, dir, parent: urlDir(m.folder, { [m.predicted]: dir, ...sources }),
-      example: true };
+    const get = async (path) => {
+      const r = await fetch(exampleUrl(path));
+      if (!r.ok) throw new Error(`example ${path}: HTTP ${r.status}`);
+      return r.text();
+    };
+    const [csv, cfg] = await Promise.all([get(`${EXAMPLE_PRED}/_results.csv`), get(`${EXAMPLE_PRED}/run_config.yaml`)]);
+    const stems = parseCsv(csv).rows.map((row) => row["file name"]).filter(Boolean);
+    const sources = [...cfg.matchAll(/^\s*- file: *['"]?(.+?)['"]?\s*$/gm)].map((m) => m[1]);
+    const file = (path) => urlFile(path.split("/").at(-1), exampleUrl(path));
+    const inPred = (path) => file(`${EXAMPLE_PRED}/${path}`);
+    const segs = (kind) => urlDir(`${kind}_segmentations`,
+      Object.fromEntries(stems.map((s) => [`${s}.txt`, inPred(`${kind}_segmentations/${s}.txt`)])));
+    const dir = urlDir(EXAMPLE_PRED, {
+      "_results.csv": inPred("_results.csv"), "run_config.yaml": inPred("run_config.yaml"),
+      ...Object.fromEntries(stems.flatMap((s) => [`${s}_measurement.jpg`, `${s}_steps.jpg`].map((n) => [n, inPred(n)]))),
+      postprocessed_segmentations: segs("postprocessed"), raw_segmentations: segs("raw"),
+    });
+    return { path: `Example (${EXAMPLE_PRED})`, dir, example: true,
+      parent: urlDir("example", { [EXAMPLE_PRED]: dir, ...Object.fromEntries(sources.map((n) => [n, file(n)])) }) };
   })();
   examplePredP.catch(() => { examplePredP = null; });
   return examplePredP;
@@ -1383,10 +1388,12 @@ function ensurePreview(pred, stem, src) {
       if (hit) return { ...hit, built: false };
       const r = await imageJob({ op: "preview", file, maxSide: EDITOR_MAX_SIDE });
       let meta = { width: r.iw, height: r.ih, k: null };
-      try {
-        meta = await writePreview(pred.dir, stem, file, { blob: r.blob, width: r.iw, height: r.ih });
-      } catch (e) {
-        console.warn(`could not save the preview of ${stem}`, e);
+      if (!pred.example) {
+        try {
+          meta = await writePreview(pred.dir, stem, file, { blob: r.blob, width: r.iw, height: r.ih });
+        } catch (e) {
+          console.warn(`could not save the preview of ${stem}`, e);
+        }
       }
       return { blob: r.blob, meta, built: true };
     })().finally(() => previewJobs.delete(key)));
@@ -1961,7 +1968,7 @@ function wire() {
     showViewerItem().catch(showError);
   });
   $("vw-img").addEventListener("click", (e) => window.open(e.target.src, "_blank", "noopener"));
-  $("vw-download").href = `${EXAMPLE_DIR}_results.csv?v=${VERSION}`;
+  $("vw-download").href = exampleUrl(`${EXAMPLE_PRED}/_results.csv`);
   $("rv-image").addEventListener("change", (e) => {
     rv.stem = e.target.value;
     showReviewImage().catch(showError);

@@ -312,4 +312,3 @@ where does the logs go when I run predict.py? I want the log to write to the pre
 
 I don't think i need to make the postprocessed segmentation folder and save those. 
 
-I dont like that data and models used in web app and save to the runs folder. 
