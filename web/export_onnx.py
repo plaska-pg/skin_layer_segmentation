@@ -1,13 +1,17 @@
-"""Export the semseg ResUNet, rotation classifier, ROI / follicle detectors and quality model to ONNX for the
+"""
+automatically exports the models to ONNX for the browser build.
+
+Export the semseg ResUNet, rotation classifier, ROI / follicle detectors and quality model to ONNX for the
 browser (GitHub Pages) build.
 
 Segmentation graph input "image": RGB float32 0-255, shape (1, 3, H, W), H and W multiples of 32.
 Segmentation graph output "probs": softmax probabilities (1, C, H, W), class 0 = background.
 Rotation graph input "image": RGB float32 0-255, (1, 3, size, size); output "logits" (1, 4).
 Writes <out>.onnx, <out-dir>/rot.onnx and <out>.json (classes, scale, tiling, rotation) and
-checks ONNX Runtime against PyTorch on the example image.
+checks ONNX Runtime against PyTorch on the example image. All weights (and the tile size) come from
+base_config.yaml: predict.weights, postprocess.{rotation,roi,follicle,quality}_weights.
 
-  python web/export_onnx.py [--weights models/3cls_best_v8_e.pt] [--out runs/web/seg]
+  python web/export_onnx.py [--out runs/web/seg]
 """
 import argparse
 import hashlib
@@ -177,24 +181,22 @@ def export_quality(weights: Path, path: Path, image: Path, k: int) -> dict:
 def main():
     sys.stdout.reconfigure(encoding="utf-8")  # torch.onnx prints emoji; cp1252 consoles crash on them
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--weights", default=PRED.get("weights", "models/3cls_best_v8_e.pt"))
     ap.add_argument("--out", default="runs/web/seg", help="output path without extension")
-    ap.add_argument("--tile", type=int, default=PRED.get("tile", 1024))
-    ap.add_argument("--image", default="examples_v1/mde101f.svs.tif", help="image for the parity check")
-    ap.add_argument("--um-per-px", type=float, default=PRED.get("um_per_px", 0.2577), help="of --image")
-    ap.add_argument("--rotation-weights", default=POST.get("rotation_weights", "models/rotate_model.pt"))
+    ap.add_argument("--image", default="web/example/review_cache/mde101f.svs.jpg", help="image for the parity check")
+    ap.add_argument("--um-per-px", type=float, default=0.8077, help="of --image")
     args = ap.parse_args()
 
-    weights = Path(repo_path(args.weights))
+    weights = Path(repo_path(PRED["weights"]))
+    tile = PRED.get("tile", 1024)
     out = Path(repo_path(args.out))
     out.parent.mkdir(parents=True, exist_ok=True)
     onnx_path = out.with_suffix(".onnx")
     ref_um_per_px = PRED.get("reference_um_per_px", 0.645)
 
     model, names, _ = load_model(str(weights), torch.device("cpu"))
-    export(BrowserModel(model).eval(), onnx_path, args.tile)
+    export(BrowserModel(model).eval(), onnx_path, tile)
 
-    patch = reference_tile(Path(repo_path(args.image)), args.um_per_px, ref_um_per_px, args.tile)
+    patch = reference_tile(Path(repo_path(args.image)), args.um_per_px, ref_um_per_px, tile)
     parity = {"tile": check(model, onnx_path, patch),
               "small_tile": check(model, onnx_path, patch[:320, :480])}
     manifest = {
@@ -207,10 +209,10 @@ def main():
         "output": {"name": "probs", "activation": "softmax"},
         "reference_um_per_px": ref_um_per_px,
         "default_um_per_px": PRED.get("um_per_px", 0.2577),
-        "tile": args.tile,
+        "tile": tile,
         "tile_overlap": TILE_OVERLAP,
         "parity": parity,
-        "rotation": export_rotation(Path(repo_path(args.rotation_weights)), out.parent / "rot.onnx",
+        "rotation": export_rotation(Path(repo_path(POST["rotation_weights"])), out.parent / "rot.onnx",
                                     Path(repo_path(args.image))),
     }
     for name in ("roi", "follicle"):
