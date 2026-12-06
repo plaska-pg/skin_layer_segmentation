@@ -1,8 +1,7 @@
 # rotate.py defaults (RotNet-style 0/90/180/270 orientation classifier). Keys = option names, dashes -> underscores.
 # Command-line flags override these. Inference: base_config.yaml rotation_weights.
 
-train:
-  dataset: datasets/rotate
+train:   # images: datasets/registry.csv rows with a rot_k
   output: runs/rotation/rotate_model.pt
   pretrained: true
   epochs: 50

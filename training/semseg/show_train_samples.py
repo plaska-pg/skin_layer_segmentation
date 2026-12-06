@@ -42,7 +42,7 @@ def caption(panel: np.ndarray, text: str, is_pseudo: bool) -> np.ndarray:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--data", default="datasets/seg_finetune")
+    ap.add_argument("--data", default="datasets/annotations/seg")
     ap.add_argument("--crop", type=int, default=512)
     ap.add_argument("--count", type=int, default=40, help="number of augmented sample panels")
     ap.add_argument("--cols", type=int, default=5)

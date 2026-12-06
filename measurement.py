@@ -36,6 +36,7 @@ Area/Length denominator.
 
 import cv2
 import numpy as np
+from scipy import ndimage as ndi
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.spatial import cKDTree
@@ -90,8 +91,12 @@ CSV_COLUMNS = [
 # visualisation primitives (shared by postprocess.py's other panels too)
 # ----------------------------------------------------------------------------
 
-def overlay(img_bgr: np.ndarray, masks: dict, alpha: float = 0.45) -> np.ndarray:
-   out = img_bgr.copy()
+def overlay(img_bgr: np.ndarray, masks: dict, alpha: float = 0.45, out: np.ndarray = None) -> np.ndarray:
+   """Masks blended over img_bgr, outlined; drawn into `out` (same shape) instead of a new copy if given."""
+   if out is None:
+       out = img_bgr.copy()
+   elif out is not img_bgr:
+       out[...] = img_bgr
    for name, m in masks.items():
        sel = np.asarray(m, dtype=bool)
        if sel.any():
@@ -99,7 +104,7 @@ def overlay(img_bgr: np.ndarray, masks: dict, alpha: float = 0.45) -> np.ndarray
            out[sel] = (alpha * color + (1 - alpha) * out[sel]).astype(np.uint8)
    line_px = max(1, min(4, round(min(out.shape[:2]) / 1500)))
    for name, m in masks.items():
-       sel = np.asarray(m, dtype=np.uint8)
+       sel = _u8(m)
        if sel.any():
            cnts, _ = cv2.findContours(sel, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
            cv2.drawContours(out, cnts, -1, (20, 20, 20), line_px, cv2.LINE_AA)
@@ -110,7 +115,7 @@ def overlay(img_bgr: np.ndarray, masks: dict, alpha: float = 0.45) -> np.ndarray
 # skeleton + distance-transform thickness (orientation-independent)
 # ----------------------------------------------------------------------------
 
-def skeleton_spine(skel: np.ndarray, dt: np.ndarray):
+def skeleton_spine(skel: np.ndarray, dt: np.ndarray = None, dt_nodes: np.ndarray = None):
    """Longest geodesic path through a (connected) skeleton - the main
    medial spine, as a graph problem: nodes = skeleton pixels, edges between
    8-connected neighbours. Two Dijkstra sweeps (by physical `length`) find
@@ -127,26 +132,29 @@ def skeleton_spine(skel: np.ndarray, dt: np.ndarray):
    if the skeleton is too small/degenerate to route.
    Uses scipy.sparse.csgraph (compiled C) rather than a pure-Python graph:
    the skeleton is a tree after hole-filling, so the path between the two
-   diameter endpoints is unique and independent of the cost weighting."""
+   diameter endpoints is unique and independent of the cost weighting.
+   `dt_nodes` (dt at np.nonzero(skel), in that order) may be given instead of `dt`."""
    ys, xs = np.nonzero(skel)
    n = len(xs)
    if n < 2:
        return skel.copy(), np.zeros_like(skel, bool), (ys, xs)
-   h, w = skel.shape
-   index_img = np.full((h + 2, w + 2), -1, dtype=np.int64)  # padded, so neighbour lookups never go out of bounds
-   index_img[ys + 1, xs + 1] = np.arange(n)
-   dt_nodes = np.maximum(dt[ys, xs].astype(np.float64), 1.0)
+   # node index of each pixel of the skeleton's bbox, padded so neighbour lookups never go out of bounds
+   y0, x0 = ys.min(), xs.min()
+   index_img = np.full((ys.max() - y0 + 3, xs.max() - x0 + 3), -1, dtype=np.int32)
+   ly, lx = ys - y0 + 1, xs - x0 + 1
+   index_img[ly, lx] = np.arange(n, dtype=np.int32)
+   dt_nodes = np.maximum((dt[ys, xs] if dt_nodes is None else dt_nodes).astype(np.float64), 1.0)
    src_list, dst_list, len_list, cost_list = [], [], [], []
    for dy in (-1, 0, 1):
        for dx in (-1, 0, 1):
            if dy == 0 and dx == 0:
                continue
-           nbr = index_img[ys + 1 + dy, xs + 1 + dx]
+           nbr = index_img[ly + dy, lx + dx]
            valid = nbr >= 0
            if not valid.any():
                continue
            i = np.nonzero(valid)[0]
-           j = nbr[valid]
+           j = nbr[valid].astype(np.int64)
            length = float(np.hypot(dy, dx))
            src_list.append(i)
            dst_list.append(j)
@@ -205,21 +213,66 @@ def _bbox_slices(mask: np.ndarray, pad: int = 1):
            slice(max(cols[0] - pad, 0), min(cols[-1] + 1 + pad, w)))
 
 
-def _prep_layer(mask: np.ndarray, hole_area_px: int = HOLE_AREA_PX):
+def _prep_layer(mask: np.ndarray, hole_area_px: int = HOLE_AREA_PX, skeleton: bool = True):
    """Hole-filled mask + its distance transform + medial-axis skeleton, computed
    once so layer_sides / layer_stats / the spine panel all reuse them instead of
    each recomputing the (expensive) skeletonize + distance transform.
-   Hole filling and skeletonizing run on the mask's bounding box only."""
-   mask = mask.astype(bool)
+   Hole filling and skeletonizing run on the mask's bounding box only. The distance
+   transform is only ever read on the skeleton, so `dt` holds just those values, in
+   np.nonzero(skel) order (see _dt_at). skeleton=False: (clean, None, None)."""
+   mask = np.asarray(mask, dtype=bool)
    clean = np.zeros_like(mask)
-   skel = np.zeros_like(mask)
+   skel = np.zeros_like(mask) if skeleton else None
    # background margin larger than hole_area_px, so edge-touching background is never filled as a hole
    sl = _bbox_slices(mask, pad=int(np.sqrt(hole_area_px)) + 1)
    if sl is not None:
-       clean[sl] = remove_small_holes(mask[sl], max_size=hole_area_px)
-       skel[sl] = skeletonize(clean[sl], method=SKELETON_METHOD)
-   dt = _distance_transform(clean)
-   return clean, dt, skel
+       _fill_small_holes(mask[sl], hole_area_px, clean[sl])
+       if skeleton:
+           skel[sl] = skeletonize(clean[sl], method=SKELETON_METHOD)
+   return clean, _dt_at(clean, *np.nonzero(skel)) if skeleton else None, skel
+
+
+def _fill_small_holes(mask: np.ndarray, max_size: int, out: np.ndarray) -> None:
+   """out[...] = remove_small_holes(mask, max_size=max_size), in bands of rows to bound memory. Exact: a
+   fillable hole spans at most max_size rows, and a background row added where a band's halo cuts the
+   frame joins any cut-off background into one component too big to fill."""
+   h, w = mask.shape
+   band, halo = 2048, max_size + 1
+   if h <= band or w <= max_size:
+       out[...] = remove_small_holes(mask, max_size=max_size)
+       return
+   for a in range(0, h, band):
+       b = min(a + band, h)
+       lo, hi = max(0, a - halo), min(h, b + halo)
+       top, bot = int(lo > 0), int(hi < h)
+       win = np.pad(mask[lo:hi], ((top, bot), (0, 0)))
+       out[a:b] = remove_small_holes(win, max_size=max_size)[top + a - lo:top + b - lo]
+
+
+def _dt_at(mask: np.ndarray, ys: np.ndarray, xs: np.ndarray) -> np.ndarray:
+   """_distance_transform(mask)[ys, xs] for row-major sorted pixels (np.nonzero order), without a whole-frame
+   float array: computed in bands of rows plus a halo, a value below the halo is exact (any background
+   outside the window is farther away); the halo is doubled until all are."""
+   out = np.empty(len(ys), np.float32)
+   sl = _bbox_slices(mask)
+   if sl is None or not len(ys):
+       return out
+   # within the bbox + 1 px of background, as _distance_transform (farther background is never nearer)
+   mask, ys, xs = mask[sl], ys - sl[0].start, xs - sl[1].start
+   h, band = mask.shape[0], 1024
+   for a in range(0, h, band):
+       b = min(a + band, h)
+       i0, i1 = np.searchsorted(ys, [a, b])
+       halo = 64
+       while i1 > i0:
+           lo, hi = max(0, a - halo), min(h, b + halo)
+           d = cv2.distanceTransform(_u8(mask[lo:hi]), cv2.DIST_L2, cv2.DIST_MASK_PRECISE)
+           v = d[ys[i0:i1] - lo, xs[i0:i1]]
+           if (lo == 0 and hi == h) or v.max() < halo:
+               out[i0:i1] = v
+               break
+           halo *= 2
+   return out
 
 
 def _layer_spine(mask: np.ndarray, hole_area_px: int = HOLE_AREA_PX,
@@ -244,19 +297,27 @@ def _layer_spine(mask: np.ndarray, hole_area_px: int = HOLE_AREA_PX,
    sl = _bbox_slices(clean)
    if sl is None:
        return spine_mask, 0.0
-   skel_c, dt_c = skel[sl], dt[sl]
+   skel_c = skel[sl]
    keep_c = keep_mask[sl] if keep_mask is not None else None
    spine_c = spine_mask[sl]  # view into spine_mask
-   comp_labels = label(clean[sl], connectivity=2)
+   comp_labels = ndi.label(clean[sl], structure=np.ones((3, 3), bool))[0]
+   # dt values (np.nonzero(skel) order) grouped by component, each group still in raster order
+   gy, gx = np.nonzero(skel_c)
+   comp_at = comp_labels[gy, gx]
+   order = np.argsort(comp_at, kind="stable")
+   comp_sorted, dt_sorted = comp_at[order], dt[order]
+   del gy, gx, comp_at, order
    total = 0.0
-   for comp_id in range(1, int(comp_labels.max()) + 1):
-       comp_skel = skel_c & (comp_labels == comp_id)
+   for comp_id, box in enumerate(ndi.find_objects(comp_labels), start=1):
+       comp_skel = skel_c[box] & (comp_labels[box] == comp_id)
        if not comp_skel.any():
            continue
-       spine, _, (pys, pxs) = skeleton_spine(comp_skel, dt_c)
-       spine_c |= spine
+       i0, i1 = np.searchsorted(comp_sorted, [comp_id, comp_id + 1])
+       spine, _, (pys, pxs) = skeleton_spine(comp_skel, dt_nodes=dt_sorted[i0:i1])
+       spine_c[box] |= spine
        if len(pxs) < 2:
            continue
+       pys, pxs = pys + box[0].start, pxs + box[1].start
        pys_f, pxs_f = np.asarray(pys, dtype=np.float64), np.asarray(pxs, dtype=np.float64)
        seg = np.hypot(np.diff(pxs_f), np.diff(pys_f))
        if keep_c is not None:
@@ -280,7 +341,7 @@ def _inner_ring(mask: np.ndarray) -> np.ndarray:
    """Mask pixels that touch a non-mask pixel (8-connected) - the layer's own
    boundary, so it lies on the layer's contour."""
    k3 = np.ones((3, 3), np.uint8)
-   return mask & (cv2.erode(mask.astype(np.uint8), k3) == 0)
+   return mask & (cv2.erode(_u8(mask), k3) == 0)
 
 
 def _largest_component(mask: np.ndarray) -> np.ndarray:
@@ -306,8 +367,13 @@ def _near_mask(mask: np.ndarray, radius: float) -> np.ndarray:
    pad = int(np.ceil(radius)) + 1
    r0, c0 = max(r0 - pad, 0), max(c0 - pad, 0)
    r1, c1 = min(r1 + pad, mask.shape[0]), min(c1 + pad, mask.shape[1])
-   bg = (~mask[r0:r1, c0:c1]).astype(np.uint8)
-   out[r0:r1, c0:c1] = cv2.distanceTransform(bg, cv2.DIST_L2, cv2.DIST_MASK_PRECISE) < radius
+   # bands of rows: background farther than the halo from a band can't be within radius of it
+   halo, band = pad + 1, 1024
+   for a in range(r0, r1, band):
+       b = min(a + band, r1)
+       lo, hi = max(r0, a - halo), min(r1, b + halo)
+       bg = np.logical_not(mask[lo:hi, c0:c1]).view(np.uint8)
+       out[a:b, c0:c1] = cv2.distanceTransform(bg, cv2.DIST_L2, cv2.DIST_MASK_PRECISE)[a - lo:b - lo] < radius
    return out
 
 
@@ -338,8 +404,7 @@ def layer_sides(sc: np.ndarray, gl: np.ndarray, hole_area_px: int = HOLE_AREA_PX
    else:
        gl, gl_dt, gl_skel = remove_small_holes(gl.astype(bool), max_size=hole_area_px), None, None
    k3 = np.ones((3, 3), np.uint8)
-   d_sc = cv2.dilate(sc.astype(np.uint8), k3) > 0
-   d_gl = cv2.dilate(gl.astype(np.uint8), k3) > 0
+   d_gl = cv2.dilate(_u8(gl), k3).view(bool)
 
 
    sc_ring = _inner_ring(sc)
@@ -349,8 +414,8 @@ def layer_sides(sc: np.ndarray, gl: np.ndarray, hole_area_px: int = HOLE_AREA_PX
        if sc_skel is None:
            sc_skel = skeletonize(sc)
        if sc_dt is None:
-           sc_dt = _distance_transform(sc)
-       typ_sc = 2 * np.median(sc_dt[sc_skel]) if sc_skel.any() else 0.0
+           sc_dt = _dt_at(sc, *np.nonzero(sc_skel))
+       typ_sc = 2 * np.median(sc_dt) if sc_skel.any() else 0.0
    else:
        typ_sc = 0.0
    gl_margin_px = float(np.clip(SC_SURFACE_GL_MARGIN_FRAC * typ_sc,
@@ -360,35 +425,55 @@ def layer_sides(sc: np.ndarray, gl: np.ndarray, hole_area_px: int = HOLE_AREA_PX
 
 
    gl_ring = _inner_ring(gl)
-   near_sc = d_sc
-   if sc.any() and gl.any():
-       # typical GL thickness from its distance transform along the medial axis
-       if gl_dt is None:
-           gl_dt = _distance_transform(gl)
-       if gl_skel is None:
-           gl_skel = skeletonize(gl)
-       typ = 2 * np.median(gl_dt[gl_skel]) if gl_skel.any() else 20.0
-       near_sc = d_sc | _near_mask(sc, max(0.5 * typ, 5.0))
+   near_sc = _near_sc(sc, gl, gl_dt, gl_skel)
    sides["gl_top"] = gl_ring & near_sc
    sides["gl_bottom"], sides["edj_runs"] = _edj_runs(gl, near_sc, cut_mask)
    return sc, gl, sides
 
 
-def _edj_runs(gl: np.ndarray, near_sc: np.ndarray, cut_mask: np.ndarray = None):
+def _near_sc(sc: np.ndarray, gl: np.ndarray, gl_dt: np.ndarray = None, gl_skel: np.ndarray = None) -> np.ndarray:
+   """Where GL boundary counts as touching SC (layer_sides): SC grown by 1 px, plus within half the GL's
+   typical thickness of SC. sc, gl = hole-filled masks; gl_dt / gl_skel from _prep_layer if available."""
+   near_sc = cv2.dilate(_u8(sc), np.ones((3, 3), np.uint8)).view(bool)
+   if sc.any() and gl.any():
+       # typical GL thickness from its distance transform along the medial axis
+       if gl_skel is None:
+           gl_skel = skeletonize(gl)
+       if gl_dt is None:
+           gl_dt = _dt_at(gl, *np.nonzero(gl_skel))
+       typ = 2 * np.median(gl_dt) if gl_skel.any() else 20.0
+       near_sc |= _near_mask(sc, max(0.5 * typ, 5.0))
+   return near_sc
+
+
+def edj_boundary(sc: np.ndarray, gl: np.ndarray, gl_dt: np.ndarray = None, gl_skel: np.ndarray = None,
+                 cut_mask: np.ndarray = None):
+   """layer_sides' 'gl_bottom' and 'edj_runs' alone, without building the other sides' masks."""
+   return _edj_runs(gl, _near_sc(sc, gl, gl_dt, gl_skel), cut_mask, own=True)
+
+
+def _u8(mask: np.ndarray) -> np.ndarray:
+   """0/1 uint8 version of a mask for OpenCV: a view of a bool mask instead of a copy."""
+   mask = np.asarray(mask)
+   return mask.view(np.uint8) if mask.dtype == bool else (mask != 0).view(np.uint8)
+
+
+def _edj_runs(gl: np.ndarray, near_sc: np.ndarray, cut_mask: np.ndarray = None, own: bool = False):
    """Split GL's outer contours (so no hole edges) into EDJ pieces: contiguous
    contour points not in near_sc, not within EDJ_CUT_MARGIN_PX of cut_mask and
    not on the image border. Contours with no excluded point (islands) are
-   skipped. Returns (edj_mask, runs) - runs are ordered (N, 2) x,y arrays."""
-   excl = near_sc.copy()
+   skipped. Returns (edj_mask, runs) - runs are ordered (N, 2) x,y arrays.
+   own: near_sc may be overwritten."""
+   excl = near_sc if own else near_sc.copy()
    if cut_mask is not None and cut_mask.any():
        m = 2 * int(EDJ_CUT_MARGIN_PX) + 1
        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (m, m))
-       excl |= cv2.dilate(cut_mask.astype(np.uint8), k) > 0
+       excl |= cv2.dilate(_u8(cut_mask), k).view(bool)
    excl[[0, -1], :] = True
    excl[:, [0, -1]] = True
    edj_mask = np.zeros(gl.shape, bool)
    runs = []
-   cnts, _ = cv2.findContours(gl.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+   cnts, _ = cv2.findContours(_u8(gl), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
    for c in cnts:
        pts = c[:, 0, :]
        keep = ~excl[pts[:, 1], pts[:, 0]]
@@ -470,15 +555,22 @@ def epidermis_tortuosity(edj_runs) -> float:
 
 def gland_stats(gland_mask: np.ndarray, um_per_px: float):
     """(number of glands, mean gland area, total gland area) in um^2."""
-    n = int(label(gland_mask.astype(bool), connectivity=2).max())
-    area = float(gland_mask.astype(bool).sum()) * um_per_px ** 2
+    gland_mask = np.asarray(gland_mask, dtype=bool)
+    sl = _bbox_slices(gland_mask)
+    n = 0 if sl is None else int(ndi.label(gland_mask[sl], structure=np.ones((3, 3), bool))[1])
+    area = float(gland_mask.sum()) * um_per_px ** 2
     return n, (area / n if n else 0.0), area
 
 
 def tissue_area_um2(img_bgr: np.ndarray, um_per_px: float, sat_threshold: float = TISSUE_SAT_THRESHOLD) -> float:
     """Total stained-tissue area (um^2): blank slide is near-unsaturated, H&E tissue is not."""
-    sat = cv2.medianBlur(cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)[..., 1], 7)
-    return float((sat > sat_threshold).sum()) * um_per_px ** 2
+    # bands with the median filter's 3-row halo: same count as the whole frame, without full-frame HSV copies
+    h, band, halo, n = img_bgr.shape[0], 1024, 3, 0
+    for y0 in range(0, h, band):
+        a, b = max(0, y0 - halo), min(h, y0 + band + halo)
+        sat = cv2.medianBlur(cv2.cvtColor(img_bgr[a:b], cv2.COLOR_BGR2HSV)[..., 1], 7)
+        n += int((sat[y0 - a:y0 - a + band] > sat_threshold).sum())
+    return float(n) * um_per_px ** 2
 
 
 
@@ -601,25 +693,8 @@ def draw_measurement_panel(rotated_img, sc_mask, gl_mask, sc_stats, gl_stats,
    h_img = rotated_img.shape[0]
    masks = {"SC": _fit_rows(sc_mask, h_img), "Epidermal": _fit_rows(gl_mask, h_img)}
    if gland_mask is not None:
-       masks["gland"] = _fit_rows(gland_mask.astype(bool), h_img)
-   vis = overlay(rotated_img, masks)
-   for name, m in masks.items():
-       cnts, _ = cv2.findContours(m.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-       cv2.drawContours(vis, cnts, -1, (20, 20, 20), 4, cv2.LINE_AA)
-       cv2.drawContours(vis, cnts, -1, CLASS_COLORS[name], 2, cv2.LINE_AA)
-   line_px = max(2, min(6, round(min(vis.shape[:2]) / 1500)))
-   if sides is not None:
-       k = np.ones((line_px, line_px), np.uint8)
-       vis[cv2.dilate(_fit_rows(sides["gl_bottom"], h_img).astype(np.uint8), k) > 0] = EDJ_COLOR
-   if spines is not None:
-       # the medial-axis spines whose length is the mean-height denominator
-       k = np.ones((line_px, line_px), np.uint8)
-       for name in ("SC", "Epidermal"):
-           if name in spines:
-               vis[cv2.dilate(_fit_rows(spines[name], h_img).astype(np.uint8), k) > 0] = SPINE_COLORS[name]
+       masks["gland"] = _fit_rows(np.asarray(gland_mask, dtype=bool), h_img)
    unit = "um" if um_per_px != 1.0 else "px"
-   if unit == "um":
-       draw_scale_bar(vis, um_per_px)
 
    def _fmt(name, stats):
        return f"{name}: mean height {stats['mean_height']:.1f} {unit}  area {stats['area']:.0f} {unit}"
@@ -628,14 +703,31 @@ def draw_measurement_panel(rotated_img, sc_mask, gl_mask, sc_stats, gl_stats,
    if gland_summary is not None:
        lines.append(f"Glands (green): {gland_summary[0]}  mean size {gland_summary[1]:.0f} {unit}^2")
    lines.append(f"EDJ tortuosity {gl_tortuosity:.2f}    "
-                f"\n black = EDJ \n red = SC spine \n magenta = Epidermal spine")
-   h, w = vis.shape[:2]
+                f"\n black = EDJ ,red = SC spine , magenta = Epidermal spine")
+   h, w = rotated_img.shape[:2]
    font_scale = max(0.5, w / 1800)          # caption size tracks the image width
    font_th = max(1, round(font_scale * 1.5))
    row_h = round(44 * font_scale)
    pad = row_h * len(lines) + round(10 * font_scale)
    canvas = np.full((h + pad, w, 3), 255, np.uint8)
-   canvas[pad:] = vis
+   # drawn straight into the canvas: no second full-size copy of a whole slide
+   vis = overlay(rotated_img, masks, out=canvas[pad:])
+   for name, m in masks.items():
+       cnts, _ = cv2.findContours(_u8(m), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+       cv2.drawContours(vis, cnts, -1, (20, 20, 20), 4, cv2.LINE_AA)
+       cv2.drawContours(vis, cnts, -1, CLASS_COLORS[name], 2, cv2.LINE_AA)
+   line_px = max(2, min(6, round(min(vis.shape[:2]) / 1500)))
+   if sides is not None:
+       k = np.ones((line_px, line_px), np.uint8)
+       vis[cv2.dilate(_u8(_fit_rows(sides["gl_bottom"], h_img)), k).view(bool)] = EDJ_COLOR
+   if spines is not None:
+       # the medial-axis spines whose length is the mean-height denominator
+       k = np.ones((line_px, line_px), np.uint8)
+       for name in ("SC", "Epidermal"):
+           if name in spines:
+               vis[cv2.dilate(_u8(_fit_rows(spines[name], h_img)), k).view(bool)] = SPINE_COLORS[name]
+   if unit == "um":
+       draw_scale_bar(vis, um_per_px)
    for i, txt in enumerate(lines):
        y = round(row_h * (i + 0.8))
        cv2.putText(canvas, txt, (round(8 * font_scale), y), cv2.FONT_HERSHEY_SIMPLEX,
@@ -670,11 +762,14 @@ def draw_spine_panel(rotated_img: np.ndarray, sc_mask: np.ndarray, gl_mask: np.n
    `spines`/`lengths_px` (from measure_layers) may be passed to reuse the
    already-computed spines instead of recomputing them here.
    `edj` (Epidermal dermal-side boundary mask), if given, is drawn in black."""
-   vis = overlay(rotated_img, {"SC": sc_mask, "Epidermal": gl_mask})
+   pad = 24 * 3 + 6  # three caption lines
+   h, w = rotated_img.shape[:2]
+   canvas = np.full((h + pad, w, 3), 255, np.uint8)
+   vis = overlay(rotated_img, {"SC": sc_mask, "Epidermal": gl_mask}, out=canvas[pad:])
    line_px = max(2, min(6, round(min(vis.shape[:2]) / 1500)))
    k = np.ones((line_px, line_px), np.uint8)
    if edj is not None:
-       vis[cv2.dilate(edj.astype(np.uint8), k) > 0] = EDJ_COLOR
+       vis[cv2.dilate(_u8(edj), k).view(bool)] = EDJ_COLOR
    lens = {}
    for name, mask in (("SC", sc_mask), ("Epidermal", gl_mask)):
        if spines is not None and name in spines:
@@ -682,7 +777,7 @@ def draw_spine_panel(rotated_img: np.ndarray, sc_mask: np.ndarray, gl_mask: np.n
        else:
            spine, length_px = _layer_spine(mask.astype(bool))
        lens[name] = length_px
-       vis[cv2.dilate(spine.astype(np.uint8), k) > 0] = SPINE_COLORS[name]
+       vis[cv2.dilate(_u8(spine), k).view(bool)] = SPINE_COLORS[name]
 
    unit = "um" if um_per_px != 1.0 else "px"
 
@@ -693,10 +788,6 @@ def draw_spine_panel(rotated_img: np.ndarray, sc_mask: np.ndarray, gl_mask: np.n
    lines = [_fmt("SC", sc_stats), _fmt("Epidermal", gl_stats),
             "red = SC medial-axis spine, magenta = Epidermal medial-axis spine "
             "(mean height = area / spine length)" + (", black = EDJ" if edj is not None else "")]
-   pad = 24 * len(lines) + 6
-   h, w = vis.shape[:2]
-   canvas = np.full((h + pad, w, 3), 255, np.uint8)
-   canvas[pad:] = vis
    for i, txt in enumerate(lines):
        cv2.putText(canvas, txt, (6, 20 + 24 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (20, 20, 20), 1, cv2.LINE_AA)
    return canvas
@@ -729,13 +820,11 @@ def measure_layers(rotated_img: np.ndarray, sc_mask: np.ndarray, gl_mask: np.nda
     CSV_COLUMNS key EXCEPT 'folder name'/'file name'/'quality' (postprocess.py adds those);
     spine_cache = {'spines': {...}, 'lengths_px': {...}, 'edj': mask} so a caller can draw the
     spine panel without recomputing the (expensive) skeleton/spine."""
-    sc_bin, gl_bin = sc_mask.astype(bool), gl_mask.astype(bool)
-    sc_prep = _prep_layer(sc_bin)   # (clean, dt, skel) - shared by layer_sides/layer_stats/spine
-    gl_prep = _prep_layer(gl_bin)
-    sc_clean, sc_dt, sc_skel = sc_prep
-    gl_clean, gl_dt, gl_skel = gl_prep
-
-    _, _, sides = layer_sides(sc_bin, gl_bin, sc_prep=sc_prep, gl_prep=gl_prep, cut_mask=cut_mask)
+    sc_bin, gl_bin = np.asarray(sc_mask, dtype=bool), np.asarray(gl_mask, dtype=bool)
+    # (clean, dt, skel); the SC skeleton is only needed to build its spine here
+    sc_clean, sc_dt, sc_skel = _prep_layer(sc_bin, skeleton=spines is None)
+    gl_clean, gl_dt, gl_skel = _prep_layer(gl_bin)
+    edj, edj_runs = edj_boundary(sc_clean, gl_clean, gl_dt, gl_skel, cut_mask)
 
     if spines is not None:
         sc_spine, gl_spine = spines["SC"], spines["Epidermal"]
@@ -743,13 +832,15 @@ def measure_layers(rotated_img: np.ndarray, sc_mask: np.ndarray, gl_mask: np.nda
     else:
         sc_spine, sc_len = _layer_spine(sc_clean, clean=sc_clean, dt=sc_dt, skel=sc_skel)
         gl_spine, gl_len = _layer_spine(gl_clean, clean=gl_clean, dt=gl_dt, skel=gl_skel)
+    # whole-slide sized: free them before the full-resolution panel is drawn
+    del sc_dt, sc_skel, gl_dt, gl_skel
     sc_stats = layer_stats(sc_clean, um_per_px, centerline_px=sc_len)
     gl_stats = layer_stats(gl_clean, um_per_px, centerline_px=gl_len)
-    gl_tortuosity = epidermis_tortuosity(sides["edj_runs"])
+    gl_tortuosity = epidermis_tortuosity(edj_runs)
     gland_summary = gland_stats(gland_mask, um_per_px) if gland_mask is not None else None
 
     panel = draw_measurement_panel(rotated_img if panel_img is None else panel_img, sc_clean, gl_clean,
-                                   sc_stats, gl_stats, gl_tortuosity, um_per_px, sides,
+                                   sc_stats, gl_stats, gl_tortuosity, um_per_px, {"gl_bottom": edj},
                                    spines={"SC": sc_spine, "Epidermal": gl_spine},
                                    gland_mask=gland_mask, gland_summary=gland_summary)
 
@@ -763,7 +854,7 @@ def measure_layers(rotated_img: np.ndarray, sc_mask: np.ndarray, gl_mask: np.nda
         row["total_sebocyte_um2"] = round(gland_summary[2], 2)
     spine_cache = {"spines": {"SC": sc_spine, "Epidermal": gl_spine},
                    "lengths_px": {"SC": sc_len, "Epidermal": gl_len},
-                   "edj": sides["gl_bottom"]}
+                   "edj": edj}
     return row, panel, spine_cache
 
 

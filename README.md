@@ -76,7 +76,7 @@ The background `run_predict_background*.ps1` scripts resolve the interpreter fro
 ### Repo layout
 - root: inference pipeline (`predict.py` -> `postprocess.py` -> `measurement.py`, settings in `base_config.yaml`), `eval_seg.py`, `interface/`
 - `training/<model>/`: each model's trainer + its config (`semseg/semseg.yaml`, `detection/roi.yaml` + `follicle.yaml`, `quality/qual.yaml`, `rotation/rotate.yaml`); `training/qc_pipeline/` trains/evaluates the ROI + follicle + quality models together. Trainers load their YAML automatically; `--config <yaml>` swaps it, command-line flags override it. Run them from the repo root.
-- `datasets/`: `seg_finetune` (segmentation), `roi_follicle` (ROI/follicle boxes + section ratings), `rotate`
+- `datasets/`: one shared image store (`images/`) + `registry.csv` (subject, split, um/px, rot_k per image; `python training\datasets.py status|check`), `annotations/seg` (segmentation labels), `annotations/qc` (ROI/follicle boxes + section ratings), `derived/` (rebuilt YOLO datasets). See training\README.md
 - `models/`: production weights (see `models/MODELS.md`); `models/init/`: starting checkpoints for training
 - `runs/`: training/eval outputs; `archive/`: retired code and runs
 
@@ -88,11 +88,24 @@ pretrained 3 class model: models\init\hist_seg_3cls.pt (+ hist_seg_3cls_args.jso
 
 ### Add or adjust P&G segmentations (pre-finetuning)
 
+For a guided desktop workflow to add images, generate or import pseudolabels, and review them:
+
+```powershell
+python training\pseudolabel_workflow.py
+```
+
+The window lists the training dataset (red rows = to review, at the top; last modified date per image)
+with three actions: **Add pseudolabels to dataset** (images + segmentations from an existing `predicted_<folder>`),
+**Generate pseudolabels** (run the models on an image folder) and **Review training dataset**. **×** on a row
+permanently deletes that image and its labels from the dataset (after a confirmation). Original files are never
+changed; in the reviewer, **Accept** makes the labels training data; training is a separate step. See
+[training/README.md](training/README.md) for locations and details.
+
 ```
 python training\semseg\add_segmentations.py
 ```
 
-### then finetune on our segmented images in datasets\seg_finetune
+### then finetune on our segmented images (registry seg images + datasets\annotations\seg)
 
 The recipe (currently v8_edge) is in training\semseg\semseg.yaml; only the run name is needed:
 ```
@@ -135,7 +148,7 @@ python training\rotation\rotate.py predict --source difficult_test_images --out 
 
 ### Follicle detection model:
 YOLO11n-OBB (class `follicle`), models\follicle_det_v4.pt. Train: `python training\detection\train_det.py train --target follicle --name <run>` (training\detection\follicle.yaml).
-New models train on `datasets\roi_follicle\yolo_follicle` (1024 px tiles at 2.5 um/px); the scale is stamped into the weights and
+New models train on `datasets\derived\yolo_follicle` (1024 px tiles at 2.5 um/px); the scale is stamped into the weights and
 postprocess.py tiles each rotated image at that scale using the slide's um/px (v4 still runs on the whole slide at `follicle_max_side`).
 Compare follicle models with `python training\qc_pipeline\qc_pipeline.py cv --name <run>` (5-fold by slide).
 In postprocess.py it runs on the rotated image and adds a "Follicles (N)" panel
@@ -147,7 +160,7 @@ Runs on the rotated image and adds a "ROI Boxes (N)" panel to the steps image. C
 in base_config.yaml; if no ROI is detected (or `roi_enabled: false`) the full frame is used.
 
 ### Section quality model:
-models\qual_v2.pt. Annotate/rate with `python training\annotate_boxes.py`, train with `python training\quality\train_qual.py train --name <run>` (training\quality\qual.yaml).
+models\qual_v2.pt. Annotate/rate with `python training\annotate_qc_boxes.py`, train with `python training\quality\train_qual.py train --name <run>` (training\quality\qual.yaml).
 ROI + follicle + quality together: `python training\qc_pipeline\qc_pipeline.py train --name <run>`, then `eval --run runs\qc_pipeline\<run>` (see training\README.md).
 
 ### Postprocessing order (postprocess.py)
@@ -190,7 +203,7 @@ just take tortuosity measure over 200um window sections of EDJ line. Like the le
   --project runs\semseg --name dataset_3cls_gland_v7
 
   
-Loads each image with its `predicted_MDE-TIFF\raw_segmentations` labels (`--labels postprocessed` for the postprocessed ones, `--preds` for another predict.py output folder). Correct any class (1/2/3; draw to add, merged with overlapping polygons of that class; Edit mode; `c` / Cut mode to outline and remove a large part of the active class's polygons), then press `a` / Accept: the TIFF, its labels and um_per_px are added to datasets\seg_finetune (train, or val for ~20% of subjects). Images already in the dataset are skipped. The trainer now reads .tif/.tiff too.
+Loads each image with its `predicted_MDE-TIFF\raw_segmentations` labels (`--labels postprocessed` for the postprocessed ones, `--preds` for another predict.py output folder). Correct any class (1/2/3; draw to add, merged with overlapping polygons of that class; Edit mode; `c` / Cut mode to outline and remove a large part of the active class's polygons), then press `a` / Accept: the TIFF goes into datasets\images (registered with its um_per_px, rot_k and the subject's split, or val for ~20% of new subjects) and its labels into datasets\annotations\seg. Images already in the dataset are skipped.
 
 
 quality, follicle detection, roi detection, and rotation should all be under qc_pipeline. 
@@ -221,7 +234,7 @@ python training\detection\train_det.py predict --target roi --source "<slides>" 
 python training\detection\train_det.py predict --target follicle --weights models\follicle_det_v4.pt --source "<slides>" --out runs\det\follicle\pseudo
 python training\annotate_qc_boxes.py --pred-source "<slides>" --um-per-px 0.2577 --preds runs\det\roi\pseudo\detections.csv,runs\det\follicle\pseudo\detections.csv
 ```
-Fix every box (add missed follicles: unboxed follicles teach the model to miss them) and rate sections (`r`). Unaccepted edits stay in `datasets\roi_follicle\pending\`; Accept copies the slide into `datasets\roi_follicle\images` with its boxes, ratings and um/px. 
+Fix every box (add missed follicles: unboxed follicles teach the model to miss them) and rate sections (`r`). Unaccepted edits stay in `datasets\annotations\qc\pending\`; Accept copies the slide into `datasets\images` (registered with its um/px) with its boxes and ratings. 
 
 how can i add the images from here to the  roi_follicle training dataset ?
  "C:\Users\plas.ka\OneDrive - Procter and Gamble\Shortcuts\Skin Biology Technology Development - Fundamental_MDE (Multi Decade & Ethnicity study)\MDE-TIFF"
@@ -239,14 +252,13 @@ During a segmentation run, just show the raw image.while is processing, show a p
 
 after pressing run, i want a pane on the right side with a green checkmark next to each image that has been analyzed so a user can clearly see the progress. 
 
-the wheel on the image being processed stays on "Measuring" too long. 
+
 Done should be a popup window with run summary. It should include a button to review segmentation results. 
 
  is it possible to detect if there is another user using/writing to the same onedrive folder? I'd want to bring this up as an error so there are no conflicts. 
 
 write user error tests to test functionality 
 the TIFF_ folder should go in the predicted_ folder. 
- if a tiff file already exists with the same name, do not remake the tiff file in TIFF_ folder.  
  Rename the predicted_ folder to analysis_outputs_<parent_dir_name>
 
   On the edit page: 
@@ -260,19 +272,44 @@ the TIFF_ folder should go in the predicted_ folder.
 
 other to do
 
-the _measurement and _steps images should go into an "image_segs" folder (as child folder of predicted_ folder)
+the _measurement and _steps images should go into an "image_segmentations folder (as child folder of predicted_folder)
 
  Zhang vs lee skeletonization comparison?
   audit the git situation. I want a user to be able to clone the repo and be able to run inference. 
 
 
+within postprocessed annotations, i want to save the ranking, roi, follicle, etc boxes .
+Estimated time until done on the run page
+
+#  seudolabel adding interface: 
+to run:
+python training\pseudolabel_workflow.py
+
+then retrain: 
+.\train_all.ps1 
 
 
- DONE:
---reprocess for single image. It overwrites its current postprocessing files (its current _measurement and _steps files, as well as the postprocessed_segmentations .txt file)
- add more logging for postprocessing. 
-- the editing tools should hover so that they are always visible. clicking to next image should be along side the editing tools 
-  - show editing pane first, and turn on "edit segmentation" by default
-  - the user should edit the postprocessed segmentations rather than the raw segmentations
-  - the user's segmentations should overwrite the postprocessed_segmentations .txt file and the _measurement and _steps files. 
-  - the user's corrected segmentations should be added as another pane to the _steps file.
+# so can choose to run predictions in the interface or use the most recent ones (pseudolable/r1) 
+
+
+
+the images are really slow to load when i am reviewing 
+
+
+retrain to make it better at lower resolutions
+
+to compare models: .\.venv\Scripts\python.exe eval_models.py
+
+to do: address web browser size limitation error
+
+why desktop inference and web inference produve different _measurment images
+
+remove advanced settings except for "resume" from web app
+
+I updated the models used in base_config. how convert to onnx files so i can use them for the web browser. 
+
+where does the logs go when I run predict.py? I want the log to write to the predicted_ folder
+
+I don't think i need to make the postprocessed segmentation folder and save those. 
+
+I dont like that data and models used in web app and save to the runs folder. 

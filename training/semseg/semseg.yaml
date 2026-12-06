@@ -3,7 +3,7 @@
 # Recipe of v8_edge (models/3cls_best_v8_e.pt): v7 fine-tune with edge-weighted CE.
 
 train:
-  data: datasets/seg_finetune
+  data: datasets/annotations/seg
   init_weights: models/init/3cls_best_v7.pt
   encoder: resnet34
   epochs: 100
@@ -29,5 +29,5 @@ predict:
   tile: 1024
 
 sweep:
-  data: datasets/seg_finetune
+  data: datasets/annotations/seg
   device: auto

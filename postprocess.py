@@ -37,8 +37,8 @@ from skimage.measure import label
 from skimage.morphology import skeletonize
 
 from config import CONFIG, repo_path
-from measurement import (CSV_COLUMNS, SKELETON_METHOD, _distance_transform, _file_date, _layer_spine,
-                         draw_gl_midline_panel, draw_spine_panel, measure_layers, overlay, skeleton_spine,
+from measurement import (CSV_COLUMNS, SKELETON_METHOD, _bbox_slices, _distance_transform, _file_date, _layer_spine,
+                         _u8, draw_gl_midline_panel, draw_spine_panel, measure_layers, overlay, skeleton_spine,
                          tissue_area_um2)
 
 # Model code (torch, training.*) is imported where used, so this module also loads in the browser (Pyodide).
@@ -74,20 +74,26 @@ QUALITY_ENABLED = _PP_CFG.get("quality_enabled", True)
 QUALITY_WEIGHTS = repo_path(_PP_CFG.get("quality_weights", "models/qual_v2.pt"))
 QUALITY_DEVICE = _PP_CFG.get("quality_device", "auto")
 QUALITY_SECTIONS = _PP_CFG.get("quality_sections", 5)
+CROP_MARGIN_UM = 200  # context kept around the tissue band in the measurement/spine panels
+PANEL_H = 480  # steps composite panel height
 # Pyodide's OpenCV is ~5-30x slower than these exact replacements for large ellipse kernels
 IN_BROWSER = sys.platform == "emscripten"
 
 
 def _component_spines(mask: np.ndarray):
     """Ordered medial-axis spine (ys, xs) of each 8-connected component of mask, in image coords."""
-    labels = label(mask, connectivity=2)
+    box = _bbox_slices(mask, pad=0)
+    if box is None:
+        return []
+    oy, ox = box[0].start, box[1].start
+    labels = label(mask[box], connectivity=2)
     spines = []
     for comp_id, sl in enumerate(ndi.find_objects(labels), start=1):
         # pad so the distance transform sees background at the crop edge
         filled = np.pad(ndi.binary_fill_holes(labels[sl] == comp_id), 1)
         _, _, (pys, pxs) = skeleton_spine(skeletonize(filled, method=SKELETON_METHOD), _distance_transform(filled))
         if len(pxs):
-            spines.append((pys + sl[0].start - 1, pxs + sl[1].start - 1))
+            spines.append((pys + sl[0].start + oy - 1, pxs + sl[1].start + ox - 1))
     return spines
 
 
@@ -97,11 +103,10 @@ def lateral_clip_keep(sc_mask: np.ndarray, gl_mask: np.ndarray, frac: float = LA
     columns) so tips that curl back over the band are trimmed at their true ends; every
     pixel takes the arc length of its nearest spine pixel. Epidermis pieces split by
     follicle/ROI masking are chained left to right into one coordinate."""
-    keep = np.ones(sc_mask.shape, bool)
-    band = sc_mask.astype(bool) | gl_mask.astype(bool)
+    band = np.logical_or(sc_mask, gl_mask)
     if frac <= 0 or not band.any():
-        return keep
-    spines = _component_spines(gl_mask.astype(bool) if gl_mask.any() else band)
+        return np.ones(sc_mask.shape, bool)
+    spines = _component_spines(np.asarray(gl_mask, dtype=bool) if gl_mask.any() else band)
     spines.sort(key=lambda p: p[1].mean())
 
     all_ys, all_xs, all_s = [], [], []
@@ -124,18 +129,25 @@ def lateral_clip_keep(sc_mask: np.ndarray, gl_mask: np.ndarray, frac: float = LA
         offset, chain_end = s[-1], b
     total = offset
     if total <= 0:
-        return keep
+        return np.ones(sc_mask.shape, bool)
     ys, xs, s = np.concatenate(all_ys), np.concatenate(all_xs), np.concatenate(all_s)
 
     rows, cols = np.nonzero(band.any(axis=1))[0], np.nonzero(band.any(axis=0))[0]
     r0, r1, c0, c1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
     src = np.ones((r1 - r0, c1 - c0), np.uint8)
     src[ys - r0, xs - c0] = 0
+    del band
     _, lab = cv2.distanceTransformWithLabels(src, cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL)
+    del src
     lut = np.zeros(int(lab.max()) + 1)
     lut[lab[ys - r0, xs - c0]] = s
     inside = ((lut >= frac * total) & (lut <= (1 - frac) * total))[lab]
-    keep[r0:r1, c0:c1] = ~band[r0:r1, c0:c1] | inside
+    del lab
+    keep = np.ones(sc_mask.shape, bool)
+    sub = keep[r0:r1, c0:c1]
+    np.logical_or(sc_mask[r0:r1, c0:c1], gl_mask[r0:r1, c0:c1], out=sub)
+    np.logical_not(sub, out=sub)
+    sub |= inside
     return keep
 
 
@@ -146,51 +158,54 @@ def lateral_clip_keep(sc_mask: np.ndarray, gl_mask: np.ndarray, frac: float = LA
 def _boundary(mask: np.ndarray) -> np.ndarray:
     """Pixels of mask with an in-frame 4-neighbour outside it."""
     b = np.zeros_like(mask)
-    b[1:] |= mask[1:] & ~mask[:-1]
-    b[:-1] |= mask[:-1] & ~mask[1:]
-    b[:, 1:] |= mask[:, 1:] & ~mask[:, :-1]
-    b[:, :-1] |= mask[:, :-1] & ~mask[:, 1:]
+    b[1:] |= mask[1:] > mask[:-1]
+    b[:-1] |= mask[:-1] > mask[1:]
+    b[:, 1:] |= mask[:, 1:] > mask[:, :-1]
+    b[:, :-1] |= mask[:, :-1] > mask[:, 1:]
     return b
 
 
-def _stamp_dilate(mask: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+def _stamp_dilate(mask: np.ndarray, kernel: np.ndarray, inplace: bool = False) -> np.ndarray:
     """cv2.dilate(mask, kernel) for a bool mask and a kernel with one run of ones per row,
-    by stamping the kernel's row runs at boundary pixels (cost ~ boundary length, not frame area)."""
+    by stamping the kernel's row runs at boundary pixels (cost ~ boundary length, not frame area).
+    Output rows are done in bands, so memory doesn't grow with boundary length x kernel height.
+    inplace: mask itself receives the result."""
     h, w = mask.shape
     ay, ax = kernel.shape[0] // 2, kernel.shape[1] // 2
-    qy, qx = np.nonzero(_boundary(mask))
+    qy, qx = np.nonzero(_boundary(mask))  # row-major: qy ascending
     if not qy.size:
         return mask
-    ys, x0s, x1s = [], [], []
-    for i, row in enumerate(kernel):
-        cols = np.flatnonzero(row)
-        if not cols.size:
-            continue
-        y = qy - (i - ay)
-        ok = (y >= 0) & (y < h)
-        ys.append(y[ok])
-        x0s.append(np.clip(qx[ok] - (cols[-1] - ax), 0, w))
-        x1s.append(np.clip(qx[ok] - (cols[0] - ax) + 1, 0, w))
-    y, x0, x1 = (np.concatenate(a) for a in (ys, x0s, x1s))
-    order = np.argsort(y, kind="stable")
-    y, x0, x1 = y[order], x0[order], x1[order]
-    c0, c1 = x0.min(), x1.max()
-    out = mask.copy()
-    band = 512  # rows per accumulation buffer, bounds memory on whole slides
-    for r0 in range(y[0], y[-1] + 1, band):
-        i0, i1 = np.searchsorted(y, [r0, r0 + band])
+    # (row offset, x0 offset, x1 offset) of each kernel row's run of ones, as stamped at a boundary pixel
+    runs = [(i - ay, cols[-1] - ax, cols[0] - ax - 1) for i, row in enumerate(kernel)
+            if (cols := np.flatnonzero(row)).size]
+    lo, hi = min(r[0] for r in runs), max(r[0] for r in runs)
+    out = mask if inplace else mask.copy()
+    band = 256
+    for r0 in range(max(0, int(qy[0]) - hi), min(h, int(qy[-1]) - lo + 1), band):
+        r1 = min(r0 + band, h)
+        # boundary pixels whose stamps reach rows [r0, r1)
+        i0, i1 = np.searchsorted(qy, [r0 + lo, r1 + hi])
         if i0 == i1:
             continue
-        r1 = y[i1 - 1] + 1
-        diff = np.zeros((r1 - r0, c1 - c0 + 1), np.int32)
-        np.add.at(diff, (y[i0:i1] - r0, x0[i0:i1] - c0), 1)
-        np.add.at(diff, (y[i0:i1] - r0, x1[i0:i1] - c0), -1)
-        out[r0:r1, c0:c1] |= np.cumsum(diff, axis=1, dtype=np.int32)[:, :c1 - c0] > 0
+        by, bx = qy[i0:i1], qx[i0:i1]
+        starts, ends = [], []
+        for dy, d0, d1 in runs:
+            y = by - dy
+            ok = (y >= r0) & (y < r1)
+            row = (y[ok] - r0) * (w + 1)
+            starts.append(row + np.clip(bx[ok] - d0, 0, w))
+            ends.append(row + np.clip(bx[ok] - d1, 0, w))
+        n = (r1 - r0) * (w + 1)
+        diff = (np.bincount(np.concatenate(starts), minlength=n)
+                - np.bincount(np.concatenate(ends), minlength=n)).reshape(r1 - r0, w + 1)
+        out[r0:r1] |= np.cumsum(diff, axis=1, dtype=np.int32)[:, :w] > 0
     return out
 
 
-def _stamp_erode(mask: np.ndarray, kernel: np.ndarray) -> np.ndarray:
-    return ~_stamp_dilate(~mask, kernel[::-1, ::-1])
+def _stamp_erode(mask: np.ndarray, kernel: np.ndarray, inplace: bool = False) -> np.ndarray:
+    out = np.logical_not(mask, out=mask) if inplace else ~mask
+    out = _stamp_dilate(out, kernel[::-1, ::-1], inplace=True)
+    return np.logical_not(out, out=out)
 
 
 def kernel_px(size_um: float, um_per_px: float) -> int:
@@ -205,8 +220,9 @@ def erode_dilate(mask: np.ndarray, size_px: int) -> np.ndarray:
         return mask
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size_px, size_px))
     if IN_BROWSER:
-        out = _stamp_dilate(_stamp_erode(mask.astype(bool), kernel), kernel)
-        return _stamp_erode(_stamp_dilate(out, kernel), kernel)
+        mask = np.asarray(mask, dtype=bool)
+        out = _stamp_dilate(_stamp_erode(mask, kernel), kernel, inplace=True)
+        return _stamp_erode(_stamp_dilate(out, kernel, inplace=True), kernel, inplace=True)
     out = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_OPEN, kernel)
     return cv2.morphologyEx(out, cv2.MORPH_CLOSE, kernel).astype(bool)
 
@@ -219,11 +235,22 @@ def keep_touching_components(sc: np.ndarray, gl: np.ndarray, gap_px: int):
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
 
     def _filter(mask, other):
-        near = (_stamp_dilate(other.astype(bool), kernel) if IN_BROWSER
-                else cv2.dilate(other.astype(np.uint8), kernel).astype(bool))
-        _, labels = cv2.connectedComponents(mask.astype(np.uint8), connectivity=8)
-        hit = np.unique(labels[near & mask])
-        return np.isin(labels, hit[hit > 0])
+        # only mask's bbox matters: dilate `other` on that bbox + the kernel radius
+        box = _bbox_slices(mask, pad=0)
+        grown = _bbox_slices(mask, pad=size)
+        sub = other[grown]
+        near = (_stamp_dilate(np.array(sub, bool), kernel, inplace=True) if IN_BROWSER
+                else cv2.dilate(_u8(sub), kernel).view(bool))
+        near = near[box[0].start - grown[0].start:box[0].stop - grown[0].start,
+                    box[1].start - grown[1].start:box[1].stop - grown[1].start]
+        m = np.ascontiguousarray(mask[box])
+        _, labels = cv2.connectedComponents(_u8(m), connectivity=8)
+        hit = np.zeros(int(labels.max()) + 1, bool)
+        hit[labels[near & m]] = True
+        hit[0] = False
+        out = np.zeros_like(mask)
+        out[box] = hit[labels]
+        return out
 
     return _filter(sc, gl), _filter(gl, sc)
 
@@ -257,15 +284,22 @@ def _get_rotation_model(weights_path: str = ROTATION_WEIGHTS, device_str: str = 
     return _rotation_model_cache[key]
 
 
+def canonical_k(img: np.ndarray, k: int = None) -> int:
+    """Quarter turns (clockwise) that make img upright: the rotate.py classifier's inverse of its
+    predicted rotation, as rotate.py's own predict() uses; a given `k` is returned as is."""
+    if k is None:
+        from training.rotation.rotate import predict_orientation
+        model, device, size = _get_rotation_model()
+        k = (4 - predict_orientation(model, img, size, device)) % 4
+    return k
+
+
 def rotate_to_canonical(img: np.ndarray, sc_mask: np.ndarray, gl_mask: np.ndarray, k: int = None):
     """Uses the trained rotate.py classifier to predict how far img was
     rotated from its upright orientation, then applies the same inverse
     quarter-turn correction rotate.py's own predict() uses. A given `k`
     (the correction, e.g. predicted in the browser) skips the classifier."""
-    if k is None:
-        from training.rotation.rotate import predict_orientation
-        model, device, size = _get_rotation_model()
-        k = (4 - predict_orientation(model, img, size, device)) % 4
+    k = canonical_k(img, k)
     return rotate_k(img, k), rotate_k(sc_mask, k), rotate_k(gl_mask, k), k
 
 
@@ -479,6 +513,48 @@ def _fit_height(panel: np.ndarray, target_h: int = 480) -> np.ndarray:
     return cv2.resize(panel, (max(1, int(round(w * target_h / h))), target_h))
 
 
+def _shrink(img: np.ndarray, target_h: int = PANEL_H):
+    """img downscaled (INTER_AREA) to target_h rows, never upscaled; returns (img, (w, h))."""
+    h, w = img.shape[:2]
+    if h <= target_h:
+        return img, (w, h)
+    size = (max(1, round(w * target_h / h)), target_h)
+    return cv2.resize(img, size, interpolation=cv2.INTER_AREA), size
+
+
+def _shrink_mask(mask: np.ndarray, size, shape=None, region=None) -> np.ndarray:
+    """Bool mask resized (nearest) to size=(w, h); with `region`, mask is that crop of a frame of `shape`."""
+    if region is not None:
+        full = np.zeros(shape[:2], bool)
+        full[region] = mask
+        mask = full
+    if mask.shape[1::-1] == tuple(size):
+        return mask
+    return cv2.resize(mask.view(np.uint8), size, interpolation=cv2.INTER_NEAREST).astype(bool)
+
+
+def _scale_boxes(boxes, fxy):
+    return [(np.asarray(q, np.float64) * fxy, c) for q, c in boxes]
+
+
+def work_size(w: int, h: int, um_per_px: float, work_um_per_px: float):
+    """(w, h) a w x h image at um_per_px is postprocessed at when downscaled to work_um_per_px,
+    or None if it isn't finer than that (or either is unset)."""
+    if not work_um_per_px or not um_per_px or um_per_px >= work_um_per_px * 0.99:
+        return None
+    f = um_per_px / work_um_per_px
+    return max(1, round(w * f)), max(1, round(h * f))
+
+
+def _tissue_region(masks, um_per_px: float, min_pad_px: int):
+    """Slices of the masks' joint bounding box plus a CROP_MARGIN_UM margin (at least min_pad_px + 16,
+    so morphology / contact filter / EDJ border tests give the same result as on the whole frame)."""
+    union = np.zeros(masks[0].shape[:2], bool)
+    for m in masks:
+        union |= m
+    return _bbox_slices(union, pad=max(round(CROP_MARGIN_UM / um_per_px), int(min_pad_px) + 16))
+
+
 def make_composite(panels, target_h: int = 480) -> np.ndarray:
     """panels: list of (label, image_bgr). Resized to a common height and
     stacked horizontally with a caption bar above each."""
@@ -501,13 +577,15 @@ def make_composite(panels, target_h: int = 480) -> np.ndarray:
 # YOLO-seg label export
 # ----------------------------------------------------------------------------
 
-def mask_to_yolo_polygons(mask: np.ndarray, min_area_px: float = 20.0):
+def mask_to_yolo_polygons(mask: np.ndarray, min_area_px: float = 20.0, frame=None):
     """Yields one (N, 2) array of (x, y) points per external contour of mask,
     normalised to [0, 1] by the mask's own width/height - same convention as
     dataset/labels/*.txt. Contours smaller than min_area_px (specks/noise)
-    are dropped; holes are not represented (RETR_EXTERNAL only)."""
-    h, w = mask.shape[:2]
-    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    are dropped; holes are not represented (RETR_EXTERNAL only).
+    `frame` = (x0, y0, w, h): mask is the crop at (x0, y0) of a w x h image (all its pixels inside the crop)."""
+    x0, y0, w, h = frame or (0, 0, mask.shape[1], mask.shape[0])
+    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE,
+                                   offset=(int(x0), int(y0)))
     for c in contours:
         if len(c) < 3 or cv2.contourArea(c) < min_area_px:
             continue
@@ -517,13 +595,15 @@ def mask_to_yolo_polygons(mask: np.ndarray, min_area_px: float = 20.0):
         yield pts
 
 
-def write_yolo_labels(pred_mask: np.ndarray, class_index: dict, out_path: Path, min_area_px: float = 20.0) -> None:
+def write_yolo_labels(pred_mask: np.ndarray, class_index: dict, out_path: Path, min_area_px: float = 20.0,
+                      frame=None) -> None:
     """Writes pred_mask's per-class contours as YOLO-seg polygon lines (same
     format/class-id convention as dataset/labels/*.txt): one line per polygon,
-    '<class_id 0-indexed> x1 y1 x2 y2 ...' with coordinates normalised [0, 1]."""
+    '<class_id 0-indexed> x1 y1 x2 y2 ...' with coordinates normalised [0, 1].
+    `frame`: see mask_to_yolo_polygons."""
     lines = []
     for name, idx in class_index.items():
-        for pts in mask_to_yolo_polygons(pred_mask == idx, min_area_px):
+        for pts in mask_to_yolo_polygons(pred_mask == idx, min_area_px, frame):
             coords = " ".join(f"{v:.6f}" for v in pts.flatten())
             lines.append(f"{idx - 1} {coords}")
     out_path.write_text("\n".join(lines) + ("\n" if lines else ""))
@@ -541,12 +621,16 @@ def long_path(p) -> Path:
     return Path("\\\\?\\" + s)
 
 
-def imwrite_jpg(path, img: np.ndarray, quality: int) -> None:
-    """cv2.imwrite can't open long or \\\\?\\ paths, so encode in memory and write via Python."""
+def encode_jpg(img: np.ndarray, quality: int) -> bytes:
     ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality])
     if not ok:
-        raise RuntimeError(f"could not encode {path}")
-    Path(path).write_bytes(buf.tobytes())
+        raise RuntimeError("could not encode a JPEG")
+    return buf.tobytes()
+
+
+def imwrite_jpg(path, img: np.ndarray, quality: int) -> None:
+    """cv2.imwrite can't open long or \\\\?\\ paths, so encode in memory and write via Python."""
+    Path(path).write_bytes(encode_jpg(img, quality))
 
 
 # ----------------------------------------------------------------------------
@@ -571,26 +655,31 @@ class _StageLog:
 
 def measure_rotated(rot_img: np.ndarray, rot_sc: np.ndarray, rot_gl: np.ndarray, rot_gland, keep: np.ndarray,
                     um_per_px: float, lateral_clip_frac: float, source_path: Path = None, log=None,
-                    spine_panel: bool = True):
+                    spine_panel: bool = True, encode_panel: bool = False):
     """Lateral clip + measure_layers on canonically rotated masks; `keep` = False where the
     tissue was cut artificially (ROI / follicles). Returns (row_extra, measurement_panel, spine_panel);
-    spine_panel is None when not requested."""
+    spine_panel is None when not requested. encode_panel: measurement_panel as JPEG bytes (quality 90),
+    encoded before the spine panel is drawn (two whole-slide panels at once may not fit in the browser)."""
     log = log or (lambda msg: None)
     # spines first, then clip: build each layer's medial-axis spine on the full
     # rotated mask so the lateral clip can't carve cut-edges into the skeleton,
     # then keep only the unclipped portion as the mean-height denominator.
     lat_keep = lateral_clip_keep(rot_sc, rot_gl, lateral_clip_frac)
     log(f"lateral clip ({int((~lat_keep & (rot_sc | rot_gl)).sum())} px trimmed)")
-    sc_spine, sc_len = _layer_spine(rot_sc.astype(bool), keep_mask=lat_keep)
-    gl_spine, gl_len = _layer_spine(rot_gl.astype(bool), keep_mask=lat_keep)
+    sc_spine, sc_len = _layer_spine(np.asarray(rot_sc, dtype=bool), keep_mask=lat_keep)
+    gl_spine, gl_len = _layer_spine(np.asarray(rot_gl, dtype=bool), keep_mask=lat_keep)
     log("layer spines")
     meas_sc, meas_gl = rot_sc & lat_keep, rot_gl & lat_keep
     cut_mask = ~keep | ~lat_keep
+    del lat_keep
     row_extra, measurement_panel, spine_cache = measure_layers(
         rot_img, meas_sc, meas_gl, um_per_px, date=_file_date(source_path),
         spines={"SC": sc_spine, "Epidermal": gl_spine},
         lengths_px={"SC": sc_len, "Epidermal": gl_len},
         gland_mask=rot_gland, cut_mask=cut_mask)
+    del cut_mask, sc_spine, gl_spine
+    if encode_panel:
+        measurement_panel = encode_jpg(measurement_panel, 90)
     log("measure_layers (skeleton, sides, EDJ, stats, measurement panel)")
     if not spine_panel:
         return row_extra, measurement_panel, None
@@ -608,7 +697,10 @@ def remeasure_labels(orig_bgr: np.ndarray, label_mask: np.ndarray, class_index: 
                      lateral_clip_frac: float = LATERAL_CLIP_FRAC, source_path: Path = None, k: int = None):
     """Measures user-edited segmentations as they are: no ROI / follicle masking or morphology.
     `label_mask` holds class_index values; `k` = known rotation correction (else predicted).
+    `orig_bgr` / `label_mask` may be one-item lists, emptied as in process_image.
     Returns (row_extra, measurement_panel, corrected_overlay), or None if SC or Epidermis is empty."""
+    orig_bgr = orig_bgr.pop() if isinstance(orig_bgr, list) else orig_bgr
+    label_mask = label_mask.pop() if isinstance(label_mask, list) else label_mask
     sc_id = class_index["SC"]
     gl_id = class_index.get("Epidermis", class_index.get("Epidermal", class_index.get("Granular Layer")))
     gland_id = class_index.get("gland", class_index.get("glands"))
@@ -617,20 +709,17 @@ def remeasure_labels(orig_bgr: np.ndarray, label_mask: np.ndarray, class_index: 
         return None
     rot_img, rot_sc, rot_gl, k = rotate_to_canonical(orig_bgr, sc, gl, k)
     rot_gland = rotate_k(label_mask == gland_id, k) if gland_id is not None else None
-    keep = np.ones(rot_img.shape[:2], bool)
-    row_extra, measurement_panel, _ = measure_rotated(rot_img, rot_sc, rot_gl, rot_gland, keep, um_per_px,
-                                                      lateral_clip_frac, source_path, spine_panel=False)
+    del orig_bgr, label_mask, sc, gl
     masks = {"SC": rot_sc, "Epidermal": rot_gl}
     if rot_gland is not None:
         masks["gland"] = rot_gland
+    region = _tissue_region(list(masks.values()), um_per_px, 0)
+    row_extra, measurement_panel, _ = measure_rotated(
+        rot_img[region], rot_sc[region], rot_gl[region], None if rot_gland is None else rot_gland[region],
+        np.ones(rot_sc[region].shape, bool), um_per_px, lateral_clip_frac, source_path, spine_panel=False)
     # the steps pane is shown 480 px tall, so draw it at that size instead of full resolution
-    h, w = rot_img.shape[:2]
-    f = min(1.0, 480 / h)
-    size = (max(1, round(w * f)), max(1, round(h * f)))
-    small = cv2.resize(rot_img, size, interpolation=cv2.INTER_AREA) if f < 1 else rot_img
-    masks = {n: cv2.resize(m.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST).astype(bool) if f < 1 else m
-             for n, m in masks.items()}
-    return row_extra, measurement_panel, overlay(small, masks)
+    small, size = _shrink(rot_img)
+    return row_extra, measurement_panel, overlay(small, {n: _shrink_mask(m, size) for n, m in masks.items()})
 
 
 def process_image(stem: str, folder_name: str, orig_bgr: np.ndarray, pred_mask: np.ndarray,
@@ -642,7 +731,11 @@ def process_image(stem: str, folder_name: str, orig_bgr: np.ndarray, pred_mask: 
     a CSV row dict (or None if SC or Epidermis is empty after masking).
     `source_path`, if given, is the original image file - its last-modified
     date is used for the CSV's 'date' column. `seg_path`, if given, receives
-    the postprocessed segmentation as YOLO-seg polygons in the original frame."""
+    the postprocessed segmentation as YOLO-seg polygons in the original frame.
+    `orig_bgr` / `pred_mask` may each be passed as a one-item list, which is emptied so they are
+    freed once rotated (whole slides in the browser's 4 GB memory)."""
+    orig_bgr = orig_bgr.pop() if isinstance(orig_bgr, list) else orig_bgr
+    pred_mask = pred_mask.pop() if isinstance(pred_mask, list) else pred_mask
     settings = postprocess_config or {}
     sc_kernel_um = settings.get("sc_erod_dil_kernel_size_um", SC_ERODE_DILATE_UM)
     gl_kernel_um = settings.get("epidermal_erod_dil_kernel_size_um", EPIDERMAL_ERODE_DILATE_UM)
@@ -662,24 +755,32 @@ def process_image(stem: str, folder_name: str, orig_bgr: np.ndarray, pred_mask: 
     if gl_id is None:
         raise KeyError("class_index must contain 'Epidermis' (or legacy 'Epidermal' / 'Granular Layer')")
     gland_id = class_index.get("gland", class_index.get("glands"))
-    gland_full = pred_mask == gland_id if gland_id is not None else np.zeros(pred_mask.shape, bool)
     log = _StageLog(stem)
     log(f"postprocess start ({orig_bgr.shape[1]}x{orig_bgr.shape[0]} px, {um_per_px:.4g} um/px)")
+    tissue_um2 = round(tissue_area_um2(orig_bgr, um_per_px), 2)
+    log("total tissue area")
 
     # Preserve raw-frame QA, but rotate the complete prediction before any
     # ROI selection so all downstream postprocessing uses the canonical orientation.
-    rot_img, rot_sc_full, rot_gl_full, k = rotate_to_canonical(
-        orig_bgr, pred_mask == sc_id, pred_mask == gl_id, settings.get("rotation_k"))
-    rot_gland = rotate_k(gland_full, k)
+    # One mask at a time, then the image, so few whole-slide copies exist at once.
+    k = canonical_k(orig_bgr, settings.get("rotation_k"))
+    rot_sc_full = rotate_k(pred_mask == sc_id, k)
+    rot_gl_full = rotate_k(pred_mask == gl_id, k)
+    rot_gland = (rotate_k(pred_mask == gland_id, k) if gland_id is not None
+                 else np.zeros(rot_sc_full.shape, bool))
+    label_dtype = pred_mask.dtype
+    del pred_mask
+    rot_img = rotate_k(orig_bgr, k)
+    del orig_bgr
     log(f"rotated {k * 90} deg")
-    # steps panels are shrunk to the composite height as soon as they are drawn (same resize make_composite
-    # would do), so full-resolution copies don't pile up in memory
-    raw_overlay = _fit_height(overlay(orig_bgr, {"SC": pred_mask == sc_id, "Epidermal": pred_mask == gl_id,
-                                                 "gland": gland_full}))
-    rotated_overlay = overlay(rot_img, {"SC": rot_sc_full, "Epidermal": rot_gl_full, "gland": rot_gland})
+    # steps panels are drawn at the composite height (PANEL_H) on a downscaled copy of the rotated frame
+    small, size = _shrink(rot_img)
+    fxy = np.array([size[0] / rot_img.shape[1], size[1] / rot_img.shape[0]])
+    small_raw = {"SC": _shrink_mask(rot_sc_full, size), "Epidermal": _shrink_mask(rot_gl_full, size),
+                 "gland": _shrink_mask(rot_gland, size)}
+    rotated_overlay = overlay(small, small_raw)
+    raw_overlay = rotate_k(rotated_overlay, -k)
     log("raw + rotated overlays")
-    rot_gland = erode_dilate(rot_gland, kernel_px(gland_kernel_um, um_per_px))
-    log(f"gland morphology ({kernel_px(gland_kernel_um, um_per_px)} px kernel)")
 
     follicles = None
     if follicle_enabled:
@@ -696,7 +797,8 @@ def process_image(stem: str, folder_name: str, orig_bgr: np.ndarray, pred_mask: 
                          for quad, confidence in follicles]
     fol_removed = follicle_mask(rot_img.shape, follicles, follicle_mask_frac)
     follicle_panels = [] if follicles is None else [
-        (f"Follicles ({len(follicles)})", _fit_height(draw_obb_panel(rotated_overlay, follicles, fol_removed)))]
+        (f"Follicles ({len(follicles)})",
+         draw_obb_panel(rotated_overlay, _scale_boxes(follicles, fxy), _shrink_mask(fol_removed, size)))]
     log("follicles: " + ("disabled/skipped" if follicles is None else f"{len(follicles)} detected"))
 
     rois = None
@@ -709,8 +811,7 @@ def process_image(stem: str, folder_name: str, orig_bgr: np.ndarray, pred_mask: 
             max_side=settings.get("roi_max_side", ROI_MAX_SIDE),
             imgsz=settings.get("roi_imgsz", ROI_IMGSZ), name="ROI")
     roi_panels = [] if rois is None else [
-        (f"ROI Boxes ({len(rois)})", _fit_height(draw_obb_panel(rotated_overlay, rois, color=(255, 0, 255))))]
-    rotated_overlay = _fit_height(rotated_overlay)
+        (f"ROI Boxes ({len(rois)})", draw_obb_panel(rotated_overlay, _scale_boxes(rois, fxy), color=(255, 0, 255)))]
     log("ROI: " + ("disabled/skipped" if rois is None else f"{len(rois)} boxes"))
     quality = ""
     # rois is None when detection didn't run (disabled / no weights) -> leave blank
@@ -725,7 +826,8 @@ def process_image(stem: str, folder_name: str, orig_bgr: np.ndarray, pred_mask: 
             device_str=settings.get("quality_device", QUALITY_DEVICE))
         if scored is not None:
             quality = round(float(np.mean(scored[0])), 3)
-            roi_panels.append((f"Quality ({quality:.2f})", _fit_height(draw_quality_panel(rot_img, *scored))))
+            roi_panels.append((f"Quality ({quality:.2f})",
+                               draw_quality_panel(small, scored[0], [q * fxy for q in scored[1]])))
         log(f"quality: {quality}")
     if rois:
         keep = roi_mask(rot_img.shape, rois)
@@ -735,31 +837,45 @@ def process_image(stem: str, folder_name: str, orig_bgr: np.ndarray, pred_mask: 
         keep = np.ones(rot_img.shape[:2], bool)
     keep &= ~fol_removed
 
+    sc_kpx, gl_kpx, gland_kpx = (kernel_px(u, um_per_px) for u in (sc_kernel_um, gl_kernel_um, gland_kernel_um))
+    gap_px = round(contact_gap_um / um_per_px)
+    region = _tissue_region([rot_sc_full & keep, rot_gl_full & keep, rot_gland], um_per_px,
+                            2 * max(sc_kpx, gl_kpx, gland_kpx) + gap_px)
+    if region is None:
+        print(f"SKIP {stem}: SC or Epidermis empty after ROI/follicle masking", flush=True)
+        return (None, None) if return_visuals else None
+    crop_keep = keep[region].copy()
+    del keep
+    rot_gland = erode_dilate(rot_gland[region], gland_kpx)
     # re-mask after morphology so closing can't reintroduce pixels outside ROI / inside follicles
-    rot_sc = erode_dilate(rot_sc_full & keep, kernel_px(sc_kernel_um, um_per_px)) & keep
-    rot_gl = erode_dilate(rot_gl_full & keep, kernel_px(gl_kernel_um, um_per_px)) & keep
-    log(f"SC/Epidermis morphology ({kernel_px(sc_kernel_um, um_per_px)} / "
-        f"{kernel_px(gl_kernel_um, um_per_px)} px kernels)")
+    rot_sc = erode_dilate(rot_sc_full[region] & crop_keep, sc_kpx) & crop_keep
+    rot_gl = erode_dilate(rot_gl_full[region] & crop_keep, gl_kpx) & crop_keep
+    del rot_sc_full, rot_gl_full, fol_removed
+    # only the crop is used from here on: keep it rather than the whole rotated slide
+    frame_shape = rot_img.shape
+    rot_img = rot_img[region].copy() if rot_img[region].size < rot_img.size else rot_img
+    log(f"SC/Epidermis/gland morphology ({sc_kpx} / {gl_kpx} / {gland_kpx} px kernels)")
     if contact_enabled:
-        rot_sc, rot_gl = keep_touching_components(rot_sc, rot_gl, round(contact_gap_um / um_per_px))
+        rot_sc, rot_gl = keep_touching_components(rot_sc, rot_gl, gap_px)
         log("contact filter")
     if not rot_sc.any() or not rot_gl.any():
         print(f"SKIP {stem}: SC or Epidermis empty after ROI/follicle masking", flush=True)
         return (None, None) if return_visuals else None
     log(f"kept SC {int(rot_sc.sum())} px, Epidermis {int(rot_gl.sum())} px")
 
-    roi_overlay = _fit_height(overlay(rot_img, {"SC": rot_sc, "Epidermal": rot_gl, "gland": rot_gland}))
-
-    midline_panel = _fit_height(draw_gl_midline_panel(rot_img, rot_sc, rot_gl))
+    small_roi = {n: _shrink_mask(m, size, frame_shape, region)
+                 for n, m in (("SC", rot_sc), ("Epidermal", rot_gl), ("gland", rot_gland))}
+    roi_overlay = overlay(small, small_roi)
+    midline_panel = draw_gl_midline_panel(small, small_roi["SC"], small_roi["Epidermal"])
     log("ROI overlay + midline panel")
 
-    row_extra, measurement_panel, spine_panel = measure_rotated(
-        rot_img, rot_sc, rot_gl, rot_gland if gland_id is not None else None, keep, um_per_px,
-        lateral_clip_frac, source_path, log=log)
+    row_extra, measurement_jpg, spine_panel = measure_rotated(
+        rot_img, rot_sc, rot_gl, rot_gland if gland_id is not None else None, crop_keep, um_per_px,
+        lateral_clip_frac, source_path, log=log, encode_panel=write_outputs)
     spine_panel = _fit_height(spine_panel)
 
     composite = make_composite([
-        ("Original", orig_bgr),
+        ("Original", rotate_k(small, -k)),
         ("Raw Prediction", raw_overlay),
         (f"Rotated Prediction ({k * 90} deg)", rotated_overlay),
         *follicle_panels,
@@ -772,22 +888,26 @@ def process_image(stem: str, folder_name: str, orig_bgr: np.ndarray, pred_mask: 
     out_dir = Path(out_dir)
     if write_outputs:
         out_dir.mkdir(parents=True, exist_ok=True)
-        imwrite_jpg(out_dir / f"{stem}_measurement.jpg", measurement_panel, 90)
+        (out_dir / f"{stem}_measurement.jpg").write_bytes(measurement_jpg)
         imwrite_jpg(out_dir / f"{stem}_steps.jpg", composite, 90)
         log(f"wrote {stem}_measurement.jpg + {stem}_steps.jpg")
     if write_outputs and seg_path is not None:
-        post_mask = np.zeros(rot_img.shape[:2], dtype=pred_mask.dtype)
+        crop_post = np.zeros(rot_sc.shape, dtype=label_dtype)
         if gland_id is not None:
-            post_mask[rot_gland] = gland_id
-        post_mask[rot_sc] = sc_id
-        post_mask[rot_gl] = gl_id
+            crop_post[rot_gland] = gland_id
+        crop_post[rot_sc] = sc_id
+        crop_post[rot_gl] = gl_id
+        # where the crop lands once rotated back to the original frame
+        r0, c0 = region[0].start, region[1].start
+        (ch, cw), (fh, fw) = crop_post.shape, frame_shape[:2]
+        for _ in range(k % 4):
+            r0, c0, ch, cw, fh, fw = fw - c0 - cw, r0, cw, ch, fw, fh
         seg_path = Path(seg_path)
         seg_path.parent.mkdir(parents=True, exist_ok=True)
-        write_yolo_labels(rotate_k(post_mask, -k), class_index, seg_path)
+        write_yolo_labels(rotate_k(crop_post, -k), class_index, seg_path, frame=(c0, r0, fw, fh))
         log(f"wrote {seg_path.name}")
 
     row = {"folder name": folder_name, "file name": stem, **row_extra, "quality": quality,
-           "total_tissue_um2": round(tissue_area_um2(orig_bgr, um_per_px), 2)}
-    log("total tissue area")
+           "total_tissue_um2": tissue_um2}
     print(f"{stem}: postprocess total {log.total():.1f}s", flush=True)
     return (row, composite) if return_visuals else row

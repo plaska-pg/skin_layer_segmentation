@@ -257,13 +257,19 @@ def remeasure_doc(doc: dict) -> str:
     """Re-measures the saved labels: rewrites <stem>_measurement.jpg, appends the correction to
     <stem>_steps.jpg and updates the CSV row. Returns a status message."""
     from measurement import _rasterise, tissue_area_um2
-    from postprocess import LATERAL_CLIP_FRAC, imwrite_jpg, remeasure_labels
+    from postprocess import LATERAL_CLIP_FRAC, imwrite_jpg, remeasure_labels, work_size
 
     pred_dir, stem, info = Path(doc["pred_dir"]), doc["stem"], doc["info"]
     lbl = pred_dir / "postprocessed_segmentations" / f"{stem}.txt"
     img_path = Path(doc["img_path"])
     img = read_image(img_path)
-    um = (info["files"].get(stem) or {}).get("um_per_px") or info["um_default"] or 1.0
+    entry = info["files"].get(stem) or {}
+    um = entry.get("um_per_px") or info["um_default"] or 1.0
+    # re-measure at the resolution predict.py postprocessed at, so edited rows compare with the others
+    wsize = work_size(img.shape[1], img.shape[0], um, entry.get("processed_um_per_px"))
+    if wsize:
+        um *= img.shape[1] / wsize[0]
+        img = cv2.resize(img, wsize, interpolation=cv2.INTER_AREA)
     class_index = {n: k + 1 for k, n in enumerate(info["names"])}
     mask = _rasterise(long_path(lbl), *img.shape[:2])
     res = remeasure_labels(img, mask, class_index, um, info["lateral_clip_frac"] or LATERAL_CLIP_FRAC,

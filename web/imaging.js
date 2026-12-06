@@ -121,9 +121,9 @@ export function resize(img, dw, dh) {
   return r.result();
 }
 
-// image size measured at (interface/app.py MAX_POST_MP / POST_UM_PER_PX): large images are reduced to postUm
-export function workSize(w, h, um, maxMP, postUm) {
-  if (w * h <= maxMP * 1e6 || um >= postUm) return [w, h];
+// image size measured at (= predict.py work_um_per_px / postprocess.work_size): finer scans are reduced to postUm
+export function workSize(w, h, um, postUm) {
+  if (!postUm || !um || um >= postUm * 0.99) return [w, h];
   const s = um / postUm;
   return [Math.max(1, pyRound(w * s)), Math.max(1, pyRound(h * s))];
 }

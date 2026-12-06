@@ -97,28 +97,37 @@ def export_rotation(weights: Path, path: Path, image: Path) -> dict:
             "parity": {"torch_vs_onnx_class_per_turn": preds, "agree": all(a == b for a, b in preds)}}
 
 
-def export_obb(name: str, weights: Path, path: Path, image: Path, k: int) -> dict:
+def export_obb(name: str, weights: Path, path: Path, image: Path, k: int, um_per_px: float) -> dict:
     """<name>.onnx from a YOLO-OBB detector (dynamic input, raw head output; web/obb.py does letterbox + NMS).
-    Parity: web/obb.py + ONNX Runtime vs postprocess.detect_obb on `image` turned upright by k."""
+    Parity: web/obb.py + ONNX Runtime vs postprocess.detect_obb (or, for weights trained on tiles at a fixed
+    um/px, detect_follicles' tiling) on `image` turned upright by k."""
     import shutil
     import onnxruntime as ort
     from ultralytics import YOLO
     import postprocess
+    from training.detection.follicle_tiles import tile_scale
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import obb
-    exported = Path(YOLO(str(weights)).export(format="onnx", dynamic=True, imgsz=POST[f"{name}_imgsz"],
+    scale = tile_scale(YOLO(str(weights)))
+    conf, max_side, imgsz = POST[f"{name}_conf"], POST[f"{name}_max_side"], POST[f"{name}_imgsz"]
+    exported = Path(YOLO(str(weights)).export(format="onnx", dynamic=True, imgsz=int(scale["tile"]) if scale else imgsz,
                                               simplify=False, nms=False, verbose=False))
     shutil.move(exported, path)
-    conf, max_side, imgsz = POST[f"{name}_conf"], POST[f"{name}_max_side"], POST[f"{name}_imgsz"]
     img = postprocess.rotate_k(cv2.imread(str(image)), k)
-    want = postprocess.detect_obb(img, str(weights), "cpu", conf, max_side, imgsz, name=name)
     sess = ort.InferenceSession(str(path), providers=["CPUExecutionProvider"])
-    x, small_shape, f = obb.prepare(img, max_side, imgsz)
-    raw = sess.run(None, {sess.get_inputs()[0].name: x})[0]
-    got = obb.postprocess(raw, x.shape[2:], small_shape, f, conf, nc=len(YOLO(str(weights)).names))
+    inp, nc = sess.get_inputs()[0].name, len(YOLO(str(weights)).names)
+    if scale:
+        want = postprocess.detect_follicles(img, um_per_px, str(weights), "cpu", conf, max_side, imgsz)
+        tiles, f, small_hw = obb.tile_inputs(img, um_per_px, scale)
+        raws = [sess.run(None, {inp: x})[0] for _, _, x in tiles]
+        got = obb.merge_tiles(raws, tiles, f, small_hw, scale, conf, nc)
+    else:
+        want = postprocess.detect_obb(img, str(weights), "cpu", conf, max_side, imgsz, name=name)
+        x, small_shape, f = obb.prepare(img, max_side, imgsz)
+        got = obb.postprocess(sess.run(None, {inp: x})[0], x.shape[2:], small_shape, f, conf, nc=nc)
     corner_err = max((float(np.abs(np.asarray(a[0]) - np.asarray(b[0])).max()) for a, b in zip(want, got)), default=0.0)
     return {"model": path.name, "source_weights": weights.name, "conf": conf, "max_side": max_side, "imgsz": imgsz,
-            "input": sess.get_inputs()[0].name, "nc": len(YOLO(str(weights)).names),
+            "tile_scale": scale, "input": inp, "nc": nc,
             "source_sha256": hashlib.sha256(weights.read_bytes()).hexdigest(),
             "parity": {"boxes_ultralytics": len(want), "boxes_onnx": len(got), "max_corner_err_px": corner_err,
                        "max_conf_err": max((abs(a[1] - b[1]) for a, b in zip(want, got)), default=0.0)}}
@@ -171,7 +180,7 @@ def main():
     ap.add_argument("--weights", default=PRED.get("weights", "models/3cls_best_v8_e.pt"))
     ap.add_argument("--out", default="runs/web/seg", help="output path without extension")
     ap.add_argument("--tile", type=int, default=PRED.get("tile", 1024))
-    ap.add_argument("--image", default="examples/s_ex_9_24_d2_l4c4.jpg", help="image for the parity check")
+    ap.add_argument("--image", default="examples_v1/mde101f.svs.tif", help="image for the parity check")
     ap.add_argument("--um-per-px", type=float, default=PRED.get("um_per_px", 0.2577), help="of --image")
     ap.add_argument("--rotation-weights", default=POST.get("rotation_weights", "models/rotate_model.pt"))
     args = ap.parse_args()
@@ -206,7 +215,7 @@ def main():
     }
     for name in ("roi", "follicle"):
         manifest[name] = export_obb(name, Path(repo_path(POST[f"{name}_weights"])), out.parent / f"{name}.onnx",
-                                    Path(repo_path(args.image)), k=3)
+                                    Path(repo_path(args.image)), k=3, um_per_px=args.um_per_px)
     manifest["quality"] = export_quality(Path(repo_path(POST["quality_weights"])), out.parent / "quality.onnx",
                                          Path(repo_path(args.image)), k=3)
     out.with_suffix(".json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

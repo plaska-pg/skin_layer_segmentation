@@ -3,7 +3,7 @@
 # Inference settings live in base_config.yaml (roi_*): roi_max_side / roi_imgsz must match max_side / imgsz here.
 
 train:
-  data: datasets/roi_follicle/yolo_det   # built by training/annotate_boxes.py (long side 1024)
+  data: datasets/derived/yolo_det   # built by training/annotate_qc_boxes.py (long side 1024)
   model: models/init/yolo11n-obb.pt
   classes: roi
   imgsz: 1024

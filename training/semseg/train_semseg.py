@@ -12,7 +12,7 @@ rasterised to a class-per-pixel mask on the fly, so no reconversion is needed.
     python training/semseg/train_semseg.py train --name v9          # recipe from semseg.yaml
     python training/semseg/train_semseg.py train --name v9b --lr 1e-4   # flags override the YAML
     python training/semseg/train_semseg.py predict --weights runs/semseg/v9/best.pt \\
-           --source datasets/seg_finetune/images/val --out preds
+           --source <images> --out preds
 
 
 Physical scale is tracked end to end: data.yaml carries the tiles' um/px (from
@@ -59,8 +59,10 @@ import torch.nn.functional as F
 import yaml
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
+cv2.utils.logging.setLogLevel(cv2.utils.logging.LOG_LEVEL_ERROR)  # scanner TIFF tags spam warnings
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root, for running this file as a script
 from training.config_utils import apply_config  # noqa: E402
+from training.datasets import Registry  # noqa: E402
 
 
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -91,24 +93,25 @@ def read_names(data_dir: Path):
 
 def read_scale(data_dir: Path):
     """um per tile pixel as recorded in data.yaml by histoseg_to_yolo.py
-    (--source-um-per-px x --downsample). None for datasets that predate scale tracking."""
+    (--source-um-per-px x --downsample), else its reference_um_per_px: TileDataset resamples every
+    registry image to that scale. None if neither is recorded."""
     y = yaml.safe_load((data_dir / "data.yaml").read_text())
     u = y.get("um_per_px")
-    return (float(u) if u else None), y.get("scale_source")
+    if u:
+        return float(u), y.get("scale_source")
+    ref = y.get("reference_um_per_px")
+    return (float(ref), "reference_um_per_px (images resampled from their registry um/px)") if ref else (None, None)
 
 
 
 
 def read_scale_calibration(data_dir: Path):
-    """Optional dataset/scale_calibration.json: {"reference_um_per_px": float,
-    "images": {stem: um_per_px}}. Lets images captured at different microscope/
-    scanner resolutions be normalised to a common physical scale before
-    training, instead of assuming every image has the same um/pixel."""
-    p = data_dir / "scale_calibration.json"
-    if not p.exists():
-        return None, {}
-    cfg = json.loads(p.read_text())
-    return cfg["reference_um_per_px"], cfg.get("images", {})
+    """(data.yaml reference_um_per_px, {image name: um/px} from the dataset registry). Lets images
+    captured at different microscope/scanner resolutions be normalised to a common physical scale
+    before training, instead of assuming every image has the same um/pixel."""
+    ref = yaml.safe_load((data_dir / "data.yaml").read_text()).get("reference_um_per_px")
+    reg = Registry()
+    return ref, {n: reg.um_per_px(n) for n in reg.rows if reg.um_per_px(n)}
 
 
 
@@ -138,20 +141,20 @@ class TileDataset(Dataset):
         um/px) view and s > 1 a finer one. The trainer derives it from --train-um-range.
         blur_p / downup_p / jpeg_p: per-sample probabilities of the resolution-degradation
         augmentations (see _degrade)."""
-        img_dir = data_dir / "images" / split
-        self.labels = data_dir / "labels" / split
-        images = sorted(p for ext in ("*.jpg", "*.jpeg", "*.png", "*.tif", "*.tiff") for p in img_dir.glob(ext))
+        self.labels = data_dir
+        reg = Registry()
+        images = reg.files("seg", split)
         # an image with no label file would teach its whole tissue section as background
         unlabeled = [p.name for p in images if not (self.labels / (p.stem + ".txt")).exists()]
         if unlabeled:
             print(f"WARNING: {split}: skipping {len(unlabeled)} image(s) with no label file: {unlabeled}")
-        self.images = [p for p in images if p.name not in unlabeled]
+        self.images = reg.primary([p for p in images if p.name not in unlabeled])
         self.crop, self.augment, self.downsample = crop, augment, downsample
         self.scale_aug, self.blur_p, self.downup_p, self.jpeg_p = tuple(scale_aug), blur_p, downup_p, jpeg_p
         self.ref_um_per_px, self.scale_map = read_scale_calibration(data_dir)
-        uncal = [p.name for p in self.images if self.ref_um_per_px and p.stem not in self.scale_map]
+        uncal = [p.name for p in self.images if self.ref_um_per_px and p.name not in self.scale_map]
         if uncal:
-            print(f"WARNING: {split}: no um_per_px in scale_calibration.json (used unscaled): {uncal}")
+            print(f"WARNING: {split}: no um_per_px in the dataset registry (used unscaled): {uncal}")
 
 
     def __len__(self):
@@ -166,7 +169,7 @@ class TileDataset(Dataset):
         mask = rasterise(self.labels / (ip.stem + ".txt"), h, w)
 
         # normalise to a common um/pixel first (if calibrated), then apply --downsample
-        native_um_per_px = self.scale_map.get(ip.stem) if self.ref_um_per_px else None
+        native_um_per_px = self.scale_map.get(ip.name) if self.ref_um_per_px else None
         scale = (native_um_per_px / self.ref_um_per_px) if native_um_per_px else 1.0
         total = scale / self.downsample
         if total != 1:
@@ -958,7 +961,8 @@ def main():
 
 
     t = sub.add_parser("train", help="train a U-Net on a histoseg_to_yolo.py dataset")
-    t.add_argument("--data", default="datasets/seg_finetune", help="dataset folder with data.yaml")
+    t.add_argument("--data", default="datasets/annotations/seg",
+                   help="label folder with data.yaml; images and splits come from datasets/registry.csv")
     t.add_argument("--encoder", default="resnet34", help="resnet18 | resnet34 | resnet50")
     t.add_argument("--no-pretrained", action="store_true", help="skip ImageNet encoder weights")
     t.add_argument("--epochs", type=int, default=60)

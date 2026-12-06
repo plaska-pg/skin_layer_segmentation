@@ -5,6 +5,8 @@
 # cropped) correctly-oriented images by 0/90/180/270 degrees and trains a CNN
 # to predict which rotation was applied. At inference time the predicted
 # rotation is undone, auto-correcting a mis-rotated scan back to upright.
+# Training images: every image in datasets/registry.csv with a rot_k (turned upright by it first),
+# train / val from the registry split.
 #
 #   python training/rotation/rotate.py train                 # rotate.yaml -> runs/rotation/rotate_model.pt
 #   python training/rotation/rotate.py predict --source inference_images --out runs/rotation/predictions
@@ -25,6 +27,7 @@ from torch.utils.data import DataLoader, Dataset
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root, for running this file as a script
 from training.config_utils import apply_config  # noqa: E402
+from training.datasets import Registry  # noqa: E402
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 ANGLES = (0, 90, 180, 270)  # class index k means "rotated k*90 deg clockwise from upright"
@@ -54,13 +57,13 @@ def rotate_k(img, k):
     return np.ascontiguousarray(np.rot90(img, k=-k))
 
 
-def load_square(path, size):
-    """Read an image and resize (never crop) the WHOLE frame to size x size -
-    rotation is the only augmentation, so no content is ever discarded."""
+def load_square(path, size, k=0):
+    """Read an image and resize (never crop) the WHOLE frame to size x size, then turn it k x 90 deg
+    clockwise - rotation is the only augmentation, so no content is ever discarded."""
     img = cv2.imread(str(path), cv2.IMREAD_COLOR)
     if img is None:
         raise FileNotFoundError(path)
-    return cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA)
+    return rotate_k(cv2.resize(img, (size, size), interpolation=cv2.INTER_AREA), k)
 
 
 def to_tensor(bgr_img):
@@ -94,10 +97,10 @@ def build_model(backbone, pretrained):
 
 class RotationDataset(Dataset):
     """Randomly rotates cached, whole-image-resized (never cropped) source
-    images; label = rotation class applied."""
+    images, made upright with their registry rot_k; label = rotation class applied."""
 
     def __init__(self, files, size, samples_per_image):
-        self.files = files
+        self.files = files  # [(path, rot_k)]
         self.size = size
         self.samples_per_image = samples_per_image
         self._cache = {}
@@ -105,10 +108,10 @@ class RotationDataset(Dataset):
     def __len__(self):
         return len(self.files) * self.samples_per_image
 
-    def _load(self, path):
-        if path not in self._cache:
-            self._cache[path] = load_square(path, self.size)
-        return self._cache[path]
+    def _load(self, item):
+        if item not in self._cache:
+            self._cache[item] = load_square(item[0], self.size, item[1])
+        return self._cache[item]
 
     def __getitem__(self, idx):
         img = self._load(self.files[idx % len(self.files)])
@@ -126,7 +129,8 @@ def save_augmentation_examples(files, size, out_path, n=8, seed=0):
     rng = random.Random(seed)
     panels = []
     for _ in range(n):
-        img = load_square(rng.choice(files), size)
+        path, k = rng.choice(files)
+        img = load_square(path, size, k)
         label = rng.randint(0, 3)
         panel = rotate_k(img, label)
         cv2.putText(panel, f"{ANGLES[label]} deg", (8, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 0), 2, cv2.LINE_AA)
@@ -170,18 +174,15 @@ def train(args):
     random.seed(args.seed)
     torch.manual_seed(args.seed)
 
-    root = Path(args.dataset)
-    train_files = list_images(root / "images" / "train")
-    val_files = list_images(root / "images" / "val") or train_files
-    if not train_files:
-        raise SystemExit(f"No images found under {root / 'images' / 'train'}")
+    reg = Registry()
+    train_files, val_files = ([(p, reg.rot_k(p.name)) for p in reg.primary(reg.files(split=s, rot=True))]
+                              for s in ("train", "val"))
+    if not train_files or not val_files:
+        raise SystemExit("need train and val images with a rot_k in datasets/registry.csv")
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     print(f"[rotate] train images: {len(train_files)}, val images: {len(val_files)}, device={device}")
-    # NOTE: datasets/rotate's images/train and images/val largely overlap (same
-    # source scans) - val accuracy here mainly tracks augmentation-robustness,
-    # not held-out generalization to unseen slides.
 
     save_augmentation_examples(train_files, args.size, out_path.parent / "augmentation_examples.jpg")
 
@@ -273,7 +274,6 @@ def main():
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_train = sub.add_parser("train", help="Train the rotation classifier.")
-    p_train.add_argument("--dataset", required=True, help="Root folder with images/train and images/val.")
     p_train.add_argument("--output", default="runs/rotation/rotate_model.pt")
     p_train.add_argument("--epochs", type=int, default=15)
     p_train.add_argument("--batch-size", type=int, default=32)

@@ -5,14 +5,12 @@
 # Override from the CLI: --set roi.epochs=2 --set qual.folds=2
 project: runs/qc_pipeline
 
-data:
-  images: datasets/roi_follicle/images
-  boxes: datasets/roi_follicle/boxes.csv
-  sections: datasets/roi_follicle/sections.csv
-  exclude: datasets/roi_follicle/excluded.txt
-  dataset: datasets/roi_follicle/yolo_det       # built by training/annotate_qc_boxes.py; its val slides are used by eval
-  follicle_dataset: datasets/roi_follicle/yolo_follicle   # fixed-um/px follicle tiles + fold<k>.yaml (same val slides)
-  calibration: datasets/roi_follicle/scale_calibration.json  # um/px of each image in images/
+data:   # images, splits and um/px come from datasets/registry.csv (training/datasets.py)
+  boxes: datasets/annotations/qc/boxes.csv
+  sections: datasets/annotations/qc/sections.csv
+  exclude: datasets/annotations/qc/excluded.txt
+  dataset: datasets/derived/yolo_det       # built by training/annotate_qc_boxes.py
+  follicle_dataset: datasets/derived/yolo_follicle   # fixed-um/px follicle tiles + fold<k>.yaml (same val slides)
   max_side: 1024
 
 eval:

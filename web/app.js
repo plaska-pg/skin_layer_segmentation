@@ -10,12 +10,13 @@ import { canCopyTiff, isSvs, openSvs, readSvsScaled, TiffWriter } from "./svs.js
 const VERSION = new URL(import.meta.url).searchParams.get("v") ?? "";
 const { ort } = window;
 const $ = (id) => document.getElementById(id);
-// larger images are measured at POST_UM_PER_PX so Pyodide stays under its 4 GB memory limit
+// scans finer than POST_UM_PER_PX are measured at it (= predict.py work_um_per_px: ~3x faster, heights within ~1%)
 const MAX_POST_MP = 45, POST_UM_PER_PX = 0.4;
 // .svs are read straight to the measuring size; above this it would not fit in Pyodide
 const MAX_SVS_WORK_MP = 150;
-// above MAX_POST_MP the measuring image is cropped to the tissue (+ margin); 108 MP crashed the measuring worker
-const CROP_MARGIN_UM = 200, MAX_MEASURE_MP = 90;
+// above MAX_POST_MP the measuring image is cropped to the tissue (+ margin); a 153 MP image measured whole peaks
+// the measuring worker at ~3.3 GB of Pyodide's 4 GB (runs/web/test/big_x2.py)
+const CROP_MARGIN_UM = 200, MAX_MEASURE_MP = 140;
 const WORKER_RECYCLE_MB = 1024;
 const EDITOR_MAX_SIDE = 4096, EDITOR_HEIGHT = 720;  // interface/seg_editor.py
 // longest side of the image shown on the Run page while it is processed
@@ -35,6 +36,8 @@ const MEASURE_PY = {
     "pipeline.py": "pipeline.py", "obb.py": "obb.py", "review.py": "review.py", "postprocess.py": "../postprocess.py",
     "measurement.py": "../measurement.py", "config.py": "../config.py", "base_config.yaml": "../base_config.yaml",
     "training/__init__.py": "../training/__init__.py", "training/qc_sections.py": "../training/qc_sections.py",
+    "training/detection/__init__.py": "../training/detection/__init__.py",
+    "training/detection/follicle_tiles.py": "../training/detection/follicle_tiles.py",
   },
 };
 const EDIT_PY = {
@@ -291,7 +294,7 @@ async function processFile(file, mpp, session, folderName = "", opts = readOptio
     if (svs) {
       ({ w: iw, h: ih } = svs);
       const tw = Math.max(1, pyRound(iw * scale)), th = Math.max(1, pyRound(ih * scale));
-      [ww, wh] = workSize(iw, ih, mpp, MAX_POST_MP, POST_UM_PER_PX);
+      [ww, wh] = workSize(iw, ih, mpp, POST_UM_PER_PX);
       const svsMpp = ww === iw ? mpp : mpp * iw / ww;
       log(`${file.name}: ${iw} x ${ih} px, ${svs.mpp ? `${mpp} \u00b5m/px from its header`
         : `no \u00b5m/px in its header, using ${mpp}`}`);
@@ -342,7 +345,8 @@ async function processFile(file, mpp, session, folderName = "", opts = readOptio
     imageProgress(0.55, "Building the mask");
     const detSide = Math.max(...["roi", "follicle", "quality"].map((m) => manifest[m]?.max_side ?? 0));
     fin = await imageJob({ op: "finish", probs, wsum, nCls, nw: net.w, nh: net.h, maxMP: MAX_POST_MP,
-      workUm: workMpp, cropMarginUm: CROP_MARGIN_UM, detSide }, [probs.buffer, wsum.buffer]);
+      workUm: workMpp, cropMarginUm: CROP_MARGIN_UM, detSide, detUm: manifest.follicle?.tile_scale?.um_per_px ?? 0 },
+      [probs.buffer, wsum.buffer]);
   } catch (e) {
     imageJob({ op: "drop" }).catch(() => {});
     throw e;
@@ -362,7 +366,8 @@ async function processFile(file, mpp, session, folderName = "", opts = readOptio
   let lines = 0;
   const res = await measureWorker.run(
     { name: file.name, rgb, mask: wm, w: fin.w, h: fin.h, umPerPx: workMpp, k, lastModified: file.lastModified,
-      quality: JSON.stringify(manifest.quality), folderName, options: opts.detect, region, det },
+      quality: JSON.stringify(manifest.quality), follicle: JSON.stringify(manifest.follicle ?? null), folderName,
+      options: opts.detect, region, det },
     [rgb.buffer, wm.buffer, ...(det ? [det.rgb.buffer] : [])],
     (line) => {
       log(line);
@@ -979,7 +984,7 @@ function runConfig(source, output, mpp, inputFiles, opts) {
       image_count: inputFiles.length, device: `browser (${currentBackend})`,
       model_class_names: manifest.classes.slice(1) },
     parameters: { um_per_px: mpp, reference_um_per_px: manifest.reference_um_per_px, tile: manifest.tile,
-      tta: opts.tta, weights: manifest.source_weights, measure_above_mp_at_um_per_px: [MAX_POST_MP, POST_UM_PER_PX] },
+      tta: opts.tta, weights: manifest.source_weights, work_um_per_px: POST_UM_PER_PX, crop_to_tissue_above_mp: MAX_POST_MP },
     resolved: { input_files: inputFiles, roi_enabled: opts.detect.roi, follicle_enabled: opts.detect.follicle,
       quality_enabled: opts.detect.quality },
   };

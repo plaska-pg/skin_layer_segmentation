@@ -78,3 +78,28 @@ def postprocess(pred: np.ndarray, in_shape, small_shape, f: float, conf: float, 
     b[:, 3] /= gy
     quads = (xywhr2xyxyxyxy(b) / f).astype(np.float32)
     return list(zip(quads, score[keep].tolist()))
+
+
+def tile_inputs(img_bgr: np.ndarray, um_per_px: float, scale: dict):
+    """follicle_tiles.detect_tiled's tiles for weights trained at scale["um_per_px"]:
+    ([(x0, y0, input tensor)], resample factor, resampled (h, w))."""
+    from training.detection.follicle_tiles import TILE_OVERLAP, has_tissue, iter_tiles, resize
+    tile = int(scale["tile"])
+    f = um_per_px / float(scale["um_per_px"])
+    small = resize(img_bgr, f)
+    tiles = [(x0, y0, prepare(c, tile, tile)[0])
+             for x0, y0, c in iter_tiles(small, tile, float(scale.get("overlap", TILE_OVERLAP))) if has_tissue(c)]
+    return tiles, f, small.shape[:2]
+
+
+def merge_tiles(raws, tiles, f: float, small_hw, scale: dict, conf: float, nc: int):
+    """[(quad in img px, conf)] from each tile's raw output, merged as follicle_tiles.detect_tiled."""
+    from training.detection.follicle_tiles import merge_tile_detections
+    tile, (h, w) = int(scale["tile"]), small_hw
+    dets = []
+    for (x0, y0, x), raw in zip(tiles, raws):
+        for q, c in postprocess(raw, x.shape[2:], (tile, tile), 1.0, conf, nc):
+            cut = ((x0 > 0 and q[:, 0].min() < 2) or (y0 > 0 and q[:, 1].min() < 2)
+                   or (x0 + tile < w and q[:, 0].max() > tile - 2) or (y0 + tile < h and q[:, 1].max() > tile - 2))
+            dets.append((q + (x0, y0), c, bool(cut)))
+    return [(q / f, c) for q, c in merge_tile_detections(dets)]

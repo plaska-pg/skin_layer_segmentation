@@ -4,7 +4,7 @@
 # predict then tile slides the same way. Older whole-slide weights (follicle_det_v4) use max_side instead.
 
 train:
-  data: datasets/roi_follicle/yolo_follicle   # tiles at 2.5 um/px built by training/annotate_qc_boxes.py; or a fold<k>.yaml in it
+  data: datasets/derived/yolo_follicle   # tiles at 2.5 um/px built by training/annotate_qc_boxes.py; or a fold<k>.yaml in it
   model: models/init/yolo11n-obb.pt
   classes: follicle
   imgsz: 1024     # = the dataset's tile size

@@ -19,7 +19,9 @@ inference_images/ Motic 40X series (see plan.md "Decisions").
 import argparse
 import builtins
 import csv
+import hashlib
 import re
+import shutil
 from datetime import datetime
 from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -38,8 +40,8 @@ from postprocess import (EPIDERMAL_ERODE_DILATE_UM, FOLLICLE_CONF, FOLLICLE_ENAB
                          FOLLICLE_PADDING_UM, FOLLICLE_WEIGHTS, GLAND_ERODE_DILATE_UM, LATERAL_CLIP_FRAC, ROI_CONF, ROI_ENABLED, ROI_WEIGHTS,
                          QUALITY_ENABLED, QUALITY_SECTIONS, QUALITY_WEIGHTS,
                          SC_EPIDERMIS_CONTACT_ENABLED, SC_EPIDERMIS_CONTACT_GAP_UM,
-                         SC_ERODE_DILATE_UM, imwrite_jpg, long_path, overlay, process_image,
-                         write_yolo_labels)  # noqa: E402
+                         SC_ERODE_DILATE_UM, _StageLog, imwrite_jpg, long_path, overlay, process_image,
+                         work_size, write_yolo_labels)  # noqa: E402
 from measurement import CSV_COLUMNS, _rasterise  # noqa: E402
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".svs"}  # .svs (Aperio) is TIFF-based - cv2 reads its
@@ -48,6 +50,8 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".svs"}  # .svs (Aperio)
 _MPP_RE = re.compile(r"MPP\s*=\s*([\d.]+)")
 TILE_OVERLAP = 0.25
 _PREDICT_CFG = CONFIG.get("predict", {})
+TILE_BATCH = _PREDICT_CFG.get("tile_batch", 4)
+FP16 = _PREDICT_CFG.get("fp16", True)
 _ORIGINAL_PRINT = builtins.print
 
 
@@ -97,6 +101,7 @@ def write_run_config(path: Path, args, src: Path, out: Path, device, names, file
                 {
                     "file": p.name,
                     "um_per_px": effective_mpp[p.name],
+                    "processed_um_per_px": _processed_um(effective_mpp[p.name], args),
                     "inference_scale": (effective_mpp[p.name] / args.reference_um_per_px)
                     if effective_mpp[p.name] else 1.0,
                 }
@@ -105,6 +110,13 @@ def write_run_config(path: Path, args, src: Path, out: Path, device, names, file
         },
     }
     path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+
+
+def _processed_um(um, args):
+    """Nominal um/px an image at `um` is postprocessed at (see postprocess.work_size)."""
+    if args.no_postprocess or work_size(1, 1, um, args.work_um_per_px) is None:
+        return um
+    return args.work_um_per_px
 
 
 def svs_mpp(path: Path):
@@ -155,7 +167,7 @@ def _tile_probs(model, x: torch.Tensor, tta: str) -> torch.Tensor:
     acc = 0
     for k, flip in ops:
         xt = torch.rot90(x, k, (2, 3))
-        p = model(xt.flip(3) if flip else xt).softmax(1)
+        p = model(xt.flip(3) if flip else xt).float().softmax(1)
         acc = acc + torch.rot90(p.flip(3) if flip else p, -k, (2, 3))
     return acc / len(ops)
 
@@ -165,28 +177,39 @@ def _ramp(n: int, ramp: int) -> np.ndarray:
     return np.clip(np.minimum(i + 0.5, n - i - 0.5) / max(ramp, 1), 1e-3, 1.0)
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _tiled_probs(model, rgb: np.ndarray, device, tile: int, overlap: float = TILE_OVERLAP,
-                 tta: str = "none") -> np.ndarray:
+                 tta: str = "none", batch: int = None, fp16: bool = None) -> np.ndarray:
     """Softmax probabilities (C, H, W) from overlapping tiles, cross-faded with a
-    linear ramp across each overlap so tile edges (poor context) carry ~no weight."""
+    linear ramp across each overlap so tile edges (poor context) carry ~no weight.
+    Tiles run `batch` at a time, in float16 autocast on CUDA when `fp16`."""
+    batch = max(1, TILE_BATCH if batch is None else batch)
+    fp16 = (FP16 if fp16 is None else fp16) and device.type == "cuda"
     h, w = rgb.shape[:2]
     m = int(tile * overlap / 2)
     stride = tile - 2 * m
     ys = sorted(set(range(0, max(1, h - tile), stride)) | {max(0, h - tile)})
     xs = sorted(set(range(0, max(1, w - tile), stride)) | {max(0, w - tile)})
+    coords = [(y0, x0) for y0 in ys for x0 in xs]
+    # every tile has the same size: min(h, tile) x min(w, tile)
+    ph, pw = min(h, tile), min(w, tile)
+    pad_h, pad_w = (32 - ph % 32) % 32, (32 - pw % 32) % 32
+    wt = np.outer(_ramp(ph, 2 * m), _ramp(pw, 2 * m))
+    mean = torch.as_tensor(MEAN, device=device).view(1, 3, 1, 1)
+    std = torch.as_tensor(STD, device=device).view(1, 3, 1, 1)
     probs, wsum = None, np.zeros((h, w), np.float32)
-    for y0 in ys:
-        for x0 in xs:
-            patch = rgb[y0:y0 + tile, x0:x0 + tile]
-            ph, pw = patch.shape[:2]
-            patch = cv2.copyMakeBorder(patch, 0, (32 - ph % 32) % 32, 0, (32 - pw % 32) % 32, cv2.BORDER_REFLECT)
-            x = torch.from_numpy(((patch.astype(np.float32) / 255 - MEAN) / STD).transpose(2, 0, 1))[None].to(device)
-            p = _tile_probs(model, x, tta)[0, :, :ph, :pw].float().cpu().numpy()
-            if probs is None:
-                probs = np.zeros((p.shape[0], h, w), np.float32)
-            wt = np.outer(_ramp(ph, 2 * m), _ramp(pw, 2 * m))
-            probs[:, y0:y0 + ph, x0:x0 + pw] += p * wt
+    for i in range(0, len(coords), batch):
+        chunk = coords[i:i + batch]
+        patches = np.stack([cv2.copyMakeBorder(rgb[y0:y0 + ph, x0:x0 + pw], 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT)
+                            for y0, x0 in chunk])
+        x = torch.from_numpy(patches).to(device).permute(0, 3, 1, 2).float()
+        x = ((x / 255 - mean) / std).contiguous(memory_format=torch.channels_last)
+        with torch.autocast(device.type, dtype=torch.float16, enabled=fp16):
+            p = _tile_probs(model, x, tta)[:, :, :ph, :pw].cpu().numpy()
+        if probs is None:
+            probs = np.zeros((p.shape[1], h, w), np.float32)
+        for (y0, x0), pt in zip(chunk, p):
+            probs[:, y0:y0 + ph, x0:x0 + pw] += pt * wt
             wsum[y0:y0 + ph, x0:x0 + pw] += wt
     return probs / wsum
 
@@ -212,9 +235,9 @@ def _upsample_argmax(probs: np.ndarray, oh: int, ow: int, band: int = 512) -> np
 
 
 def predict_mask(model, orig_bgr: np.ndarray, device, scale: float, tile: int = 1024,
-                 tta: str = "none") -> np.ndarray:
+                 tta: str = "none", log=None, batch: int = None, out_size=None) -> np.ndarray:
     """Class-index mask (0=bg, 1..N=names), at the ORIGINAL image's own
-    resolution. The input is resized by `scale` to the model's training um/px
+    resolution (or `out_size` = (w, h) of the same field of view). The input is resized by `scale` to the model's training um/px
     and run as overlapping `tile` px tiles, so GPU memory stays bounded without
     ever downscaling a large slide below the training resolution. Class
     probabilities (not labels) are resampled back, so edges are sub-pixel smooth."""
@@ -223,27 +246,37 @@ def predict_mask(model, orig_bgr: np.ndarray, device, scale: float, tile: int = 
     resized = (th, tw) != (oh, ow)
     bgr = cv2.resize(orig_bgr, (tw, th), interpolation=cv2.INTER_AREA if (tw < ow or th < oh) else cv2.INTER_LINEAR) \
         if resized else orig_bgr
-    probs = _tiled_probs(model, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), device, tile, tta=tta)
-    if resized:
-        return _upsample_argmax(probs, oh, ow)
-    return probs.argmax(0).astype(np.uint8)
+    log = log or (lambda msg: None)
+    log("seg resize")
+    probs = _tiled_probs(model, cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), device, tile, tta=tta, batch=batch)
+    log("seg tiles")
+    mw, mh = out_size or (ow, oh)
+    mask = _upsample_argmax(probs, mh, mw) if (th, tw) != (mh, mw) else probs.argmax(0).astype(np.uint8)
+    log("seg upsample argmax")
+    return mask
 
 
 def predict_mask_safe(model, orig_bgr: np.ndarray, device, scale: float, name: str = "",
-                      tile: int = 1024, tta: str = "none") -> np.ndarray:
-    """predict_mask, falling back to CPU (moving the model there and back) on a CUDA
-    out-of-memory error - whole-slide images vary enough in size that one image fitting
+                      tile: int = 1024, tta: str = "none", log=None, out_size=None) -> np.ndarray:
+    """predict_mask, falling back to one tile at a time and then to CPU (moving the model there and
+    back) on a CUDA out-of-memory error - whole-slide images vary enough in size that one image fitting
     on a small GPU (e.g. 4GB) doesn't guarantee the next one will."""
     try:
-        return predict_mask(model, orig_bgr, device, scale, tile, tta)
+        return predict_mask(model, orig_bgr, device, scale, tile, tta, log, out_size=out_size)
     except (torch.OutOfMemoryError, torch.AcceleratorError) as e:
         if device.type != "cuda":
             raise
-        print(f"{name}: GPU out of memory ({e}); clearing cache and retrying on CPU", flush=True)
         torch.cuda.empty_cache()
+        if TILE_BATCH > 1:
+            print(f"{name}: GPU out of memory ({e}); retrying one tile at a time", flush=True)
+            try:
+                return predict_mask(model, orig_bgr, device, scale, tile, tta, log, batch=1, out_size=out_size)
+            except (torch.OutOfMemoryError, torch.AcceleratorError):
+                torch.cuda.empty_cache()
+        print(f"{name}: GPU out of memory ({e}); clearing cache and retrying on CPU", flush=True)
         model.to("cpu")
         try:
-            return predict_mask(model, orig_bgr, torch.device("cpu"), scale, tile, tta)
+            return predict_mask(model, orig_bgr, torch.device("cpu"), scale, tile, tta, log, out_size=out_size)
         finally:
             model.to(device)
             torch.cuda.empty_cache()
@@ -256,6 +289,8 @@ def load_model(weights: str, device):
     model = ResUNet(len(names) + 1, ckpt["encoder"], pretrained=False, full_res=ckpt.get("full_res", False)).to(device)
     model.load_state_dict(ckpt["model"])
     model.eval()
+    if device.type == "cuda":
+        model.to(memory_format=torch.channels_last)
     return model, names, class_index
 
 
@@ -281,6 +316,9 @@ def main():
                           "memory without downscaling. Lower it (e.g. 768) if you hit CUDA out-of-memory errors.")
     ap.add_argument("--tta", choices=list(TTA_OPS), default=_PREDICT_CFG.get("tta", "none"),
                      help="test-time augmentation per tile: none, flip (4 passes) or d4 (flips + rot90, 8 passes)")
+    ap.add_argument("--work-um-per-px", type=float, default=_PREDICT_CFG.get("work_um_per_px", 0.4),
+                     help="postprocess/measure finer images downscaled to this um/px (0 = native resolution); "
+                          "~3x faster at 0.4 with heights within ~1%%")
     ap.add_argument("--no-postprocess", action="store_true",
                      help="skip close/ROI/rotate/measure - just write raw prediction overlays")
     ap.add_argument("--no-labels", action="store_true",
@@ -367,7 +405,7 @@ def main():
 
     csv_path = Path(args.csv_out) if args.csv_out else out / "_results.csv"
     csv_io = long_path(csv_path)
-    prior_rows, fieldnames = {}, list(CSV_COLUMNS)
+    prior_rows, fieldnames = {}, list(CSV_COLUMNS) + ["processed_um_per_px"]
     if (args.resume or args.reprocess) and csv_io.exists():
         with csv_io.open(newline="") as f:
             reader = csv.DictReader(f)
@@ -392,12 +430,15 @@ def main():
 
     def _collect(name, row):
         if row:
+            if row["file name"] in proc_um:
+                row["processed_um_per_px"] = proc_um[row["file name"]]
             _write_row(row)
             print(f"{name}: SC area {row['SC area']:.0f}  Epidermal area {row['Epidermal area']:.0f}", flush=True)
 
     use_pool = args.workers > 1 and not args.no_postprocess
     executor = ThreadPoolExecutor(max_workers=args.workers) if use_pool else None
     pending = {}  # future -> file name, capped at args.workers so raw images in flight stay bounded
+    seen, duplicates, proc_um = {}, [], {}
 
     for i, p in enumerate(files, 1):
         label_path = labels_dir / f"{p.stem}.txt"
@@ -413,29 +454,52 @@ def main():
                 _save_svs_tiff(p, tiff_dir)
                 continue
         print(f"[{i}/{len(files)}] {p.name}: reading...", flush=True)
+        log = _StageLog(p.stem)
         orig_bgr = cv2.imread(str(p))
         if orig_bgr is None:
             print(f"WARNING: could not read {p}, skipping", flush=True)
             continue
-        _save_svs_tiff(p, tiff_dir, orig_bgr)
+        log("read")
+        if p.suffix.lower() == ".svs":
+            _save_svs_tiff(p, tiff_dir, orig_bgr)
+            log("svs tiff")
         um_per_px = effective_mpp[p.name]
         if um_per_px != args.um_per_px:
             print(f"{p.name}: using embedded MPP {um_per_px:.4g} um/px (overrides --um-per-px {args.um_per_px})",
                   flush=True)
+        key = (orig_bgr.shape, um_per_px, hashlib.blake2b(orig_bgr.data, digest_size=16).digest())
+        if key in seen:
+            print(f"[{i}/{len(files)}] {p.name}: same pixels as {seen[key]}, will copy its results", flush=True)
+            duplicates.append((p, seen[key]))
+            continue
+        seen[key] = p.stem
+        log("pixel hash")
         scale = (um_per_px / args.reference_um_per_px) if um_per_px else 1.0
+        post_bgr, post_um = None, um_per_px
+        wsize = None if args.no_postprocess else work_size(orig_bgr.shape[1], orig_bgr.shape[0], um_per_px,
+                                                           args.work_um_per_px)
+        if wsize:
+            post_bgr = cv2.resize(orig_bgr, wsize, interpolation=cv2.INTER_AREA)
+            post_um = um_per_px * orig_bgr.shape[1] / wsize[0]
+            proc_um[p.stem] = round(post_um, 4)
+            log(f"work resolution {post_um:.4g} um/px ({wsize[0]}x{wsize[1]})")
+        elif um_per_px:
+            proc_um[p.stem] = round(um_per_px, 4)
         if (args.resume or args.reprocess) and label_path.exists():
             print(f"[{i}/{len(files)}] {p.name}: reusing saved labels, skipping GPU inference...", flush=True)
-            pred_mask = _rasterise(label_path, *orig_bgr.shape[:2])
+            pred_mask = _rasterise(label_path, *(post_bgr.shape[:2] if post_bgr is not None else orig_bgr.shape[:2]))
         else:
             if args.reprocess:
                 print(f"WARNING {p.name}: no saved raw labels at {label_path}, running inference", flush=True)
             print(f"[{i}/{len(files)}] {p.name}: running inference ({orig_bgr.shape[1]}x{orig_bgr.shape[0]})...",
                   flush=True)
-            pred_mask = predict_mask_safe(model, orig_bgr, device, scale, name=p.name, tile=args.tile, tta=args.tta)
+            pred_mask = predict_mask_safe(model, orig_bgr, device, scale, name=p.name, tile=args.tile, tta=args.tta,
+                                          log=log, out_size=wsize)
             if device.type == "cuda":
                 torch.cuda.empty_cache()  # defragment cache between images so one large image doesn't starve the next
             if not args.no_labels:
                 write_yolo_labels(pred_mask, class_index, label_path)
+                log("raw labels")
 
         if args.no_postprocess:
             masks = {n: pred_mask == (k + 1) for k, n in enumerate(names)}
@@ -443,9 +507,11 @@ def main():
             print(f"{p.name}: wrote raw overlay", flush=True)
             continue
 
+        if post_bgr is not None:
+            orig_bgr = post_bgr
         if executor is None:
             row = process_image(p.stem, src.name, orig_bgr, pred_mask, class_index,
-                                 um_per_px or 1.0, out_io, source_path=p, seg_path=post_label_path)
+                                 post_um or 1.0, out_io, source_path=p, seg_path=post_label_path)
             _collect(p.name, row)
             continue
 
@@ -454,7 +520,7 @@ def main():
             for fut in done:
                 _collect(pending.pop(fut), fut.result())
         fut = executor.submit(process_image, p.stem, src.name, orig_bgr, pred_mask, class_index,
-                               um_per_px or 1.0, out_io, source_path=p, seg_path=post_label_path)
+                               post_um or 1.0, out_io, source_path=p, seg_path=post_label_path)
         pending[fut] = p.name
 
     if pending:
@@ -463,6 +529,16 @@ def main():
             _collect(pending.pop(fut), fut.result())
     if executor:
         executor.shutdown(wait=True)
+
+    by_stem = {r["file name"]: r for r in rows}
+    for p, first in duplicates:
+        for name in ("{}_measurement.jpg", "{}_steps.jpg", "{}_overlay.jpg",
+                     "raw_segmentations/{}.txt", "postprocessed_segmentations/{}.txt"):
+            if (out_io / name.format(first)).exists():
+                shutil.copyfile(out_io / name.format(first), out_io / name.format(p.stem))
+        if first in by_stem:
+            _write_row({**by_stem[first], "file name": p.stem})
+        print(f"{p.name}: copied results of identical image {first}", flush=True)
 
     csv_file.close()
     print(f"\nWrote {len(rows)} rows to {csv_path}")

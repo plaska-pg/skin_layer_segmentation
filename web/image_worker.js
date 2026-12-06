@@ -119,11 +119,11 @@ async function prepare({ id, file, um, scale, maxMP, postUm, rotSize, maxSide, d
   const sq = resize(img, rotSize, rotSize);
   const blob = await preview(img, maxSide, logs);
   const tw = Math.max(1, pyRound(iw * scale)), th = Math.max(1, pyRound(ih * scale));
-  const [ww, wh] = workSize(iw, ih, um, maxMP, postUm);
+  const [ww, wh] = workSize(iw, ih, um, postUm);
   if (ww !== iw || wh !== ih) {
     t0 = performance.now();
     held = resize(img, ww, wh);
-    logs.push(`${(iw * ih / 1e6).toFixed(0)} MP > ${maxMP} MP: measuring at ${ww} x ${wh} px, ${ms(t0)}`);
+    logs.push(`measuring at ${postUm} \u00b5m/px: ${ww} x ${wh} px, ${ms(t0)}`);
   } else held = img;
   let net = img;
   if (scale !== 1 && (tw !== iw || th !== ih)) {
@@ -151,7 +151,7 @@ async function hold({ id, work, maxSide, dispSide }, report) {
 }
 
 // Run: probabilities -> mask at the measuring resolution; a huge image is cropped to its tissue
-function finish({ id, probs, wsum, nCls, nw, nh, maxMP, workUm, cropMarginUm, detSide }) {
+function finish({ id, probs, wsum, nCls, nw, nh, maxMP, workUm, cropMarginUm, detSide, detUm = 0 }) {
   if (!held) throw new Error("the image was dropped by the image worker");
   let work = held;
   held = null;
@@ -168,8 +168,9 @@ function finish({ id, probs, wsum, nCls, nw, nh, maxMP, workUm, cropMarginUm, de
       margin: Math.round(cropMarginUm / workUm) });
     if (box) {
       region = [...box, work.w, work.h];
-      // the detectors and quality model downscale the whole image to their max side anyway
-      const f = Math.min(1, detSide / Math.max(work.w, work.h));
+      // the detectors and quality model downscale the whole image to their max side anyway; tiled
+      // (fixed um/px) follicle weights need it at detUm at least
+      const f = Math.min(1, Math.max(detSide / Math.max(work.w, work.h), detUm ? workUm / detUm : 0));
       const d = resize(work, Math.max(1, pyRound(work.w * f)), Math.max(1, pyRound(work.h * f)));
       det = { rgb: d.px, w: d.w, h: d.h };
       wm = crop({ w: work.w, h: work.h, px: mask, cn: 1 }, box).px;
@@ -204,7 +205,7 @@ async function source({ id, op, file, maxSide, um, maxMP, postUm, rotSize, label
     return [{ id, iw, ih, blob }, []];
   }
   // re-measure input: 224 px square for the rotation model (if needed) + image at the measuring resolution
-  const [ww, wh] = workSize(iw, ih, um, maxMP, postUm);
+  const [ww, wh] = workSize(iw, ih, um, postUm);
   let sq = null, work;
   if (svs) {
     ({ sq = null, work } = await readSvsScaled(svs, { work: [ww, wh], ...(rotSize ? { sq: [rotSize, rotSize] } : {}) }));

@@ -2,16 +2,17 @@
 """
 train_qual.py -- score the quality of ROI sections (1 worst - 3 best) with an ordinal ResNet.
 
-    python training/annotate_boxes.py                  # rate sections (r = rate mode) -> datasets/roi_follicle/sections.csv
+    python training/annotate_qc_boxes.py               # rate sections (r = rate mode) -> datasets/annotations/qc/sections.csv
     python training/quality/train_qual.py train --name cv1      # qual.yaml; 5-fold CV by slide + final fit -> runs/qual/cv1/
     python training/quality/train_qual.py predict --weights runs/qual/cv1/final/best.pt \\
-           --source datasets/roi_follicle/images --rois datasets/roi_follicle/boxes.csv
+           --source datasets/images --rois datasets/annotations/qc/boxes.csv
     python training/quality/train_qual.py predict --weights runs/qual/cv1/final/best.pt \\
            --source <slides> --rois runs/det/roi/predict/detections.csv --min-conf 0.25
 
-Training reads the rated rows of sections.csv and cuts each section out of its --source image on the
-fly (perspective warp stretched to fill an imgsz x imgsz tile, so every pixel comes from the section;
-no padding). Images are
+Training reads the rated rows of sections.csv and cuts each section out of its image in datasets/images on
+the fly (perspective warp stretched to fill an imgsz x imgsz tile, so every pixel comes from the section;
+no padding). Slides in the registry's test split are left out; folds group the sections by registry subject.
+Images are
 downscaled to --max-side first, the same as at predict time. --mode gray converts to grayscale
 (default color); the checkpoint remembers the mode so predict converts the same way.
 <run>/train_examples/rating_{1,2,3}.jpg show augmented tiles as the model sees them.
@@ -46,8 +47,9 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root, for running this file as a script
 from training.annotate_qc_boxes import (CSV_HEADER, RATING_COLORS, ROI_CLASS, even_sections,  # noqa: E402
-                                     list_images, load_excluded, load_scaled, section_quad, slide_key)
+                                     list_images, load_excluded, load_scaled, section_quad)
 from training.config_utils import apply_config  # noqa: E402
+from training.datasets import IMAGES, QC, Registry  # noqa: E402
 from training.qc_sections import mode_of, prepare, score_color, to_gray, warp_section  # noqa: E402,F401
 
 MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -80,14 +82,18 @@ def to_tensor(tiles):
 
 def load_rated(a):
     """Rated sections (quads scaled to --max-side) and the downscaled images they come from."""
+    reg = Registry()
     excluded = load_excluded(a.exclude)
     with open(a.sections_csv, newline="") as f:
-        rows = [r for r in csv.DictReader(f) if r["rating"] and r["image"] not in excluded]
+        rows = [r for r in csv.DictReader(f) if r["rating"] and r["image"] not in excluded
+                and reg.split(r["image"]) != "test"]
+    keep = {p.name for p in reg.primary([IMAGES / n for n in {r["image"] for r in rows}])}
+    rows = [r for r in rows if r["image"] in keep]
     samples, images, scale = [], {}, {}
     for r in rows:
         name = r["image"]
         if name not in images:
-            p = Path(a.source) / name
+            p = IMAGES / name
             if not p.exists():
                 print(f"{p} not found; its sections are skipped", flush=True)
                 images[name] = None
@@ -98,9 +104,9 @@ def load_rated(a):
             continue
         quad = np.array([float(r[k]) for k in QUAD_COLS], np.float32).reshape(4, 2) * scale[name]
         samples.append({"image": name, "roi_idx": int(r["roi_idx"]), "section": int(r["section"]),
-                        "rating": int(r["rating"]), "quad": quad, "group": slide_key(Path(name).stem)})
+                        "rating": int(r["rating"]), "quad": quad, "group": reg.subject(name)})
     if not samples:
-        raise SystemExit(f"no rated sections in {a.sections_csv}; rate some with: python training/annotate_boxes.py (key r)")
+        raise SystemExit(f"no rated sections in {a.sections_csv}; rate some with: python training/annotate_qc_boxes.py (key r)")
     return samples, {k: v for k, v in images.items() if v is not None}
 
 
@@ -525,12 +531,10 @@ def score_image(model, ckpt, p: Path, rs, out: Path, device, batch, cache):
 def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
-    root = Path("datasets/roi_follicle")
 
     t = sub.add_parser("train", help="cross-validate and train the section quality model on sections.csv")
-    t.add_argument("--sections-csv", default=str(root / "sections.csv"))
-    t.add_argument("--source", default=str(root / "images"), help="images the sections.csv coordinates refer to")
-    t.add_argument("--exclude", default=str(root / "excluded.txt"))
+    t.add_argument("--sections-csv", default=str(QC / "sections.csv"), help="coordinates refer to datasets/images")
+    t.add_argument("--exclude", default=str(QC / "excluded.txt"))
     t.add_argument("--max-side", type=int, default=1024, help="images are downscaled to this long side")
     t.add_argument("--arch", default="resnet18", help="torchvision resnet18 | resnet34 | resnet50")
     t.add_argument("--init", choices=["imagenet", "hist", "none"], default="imagenet",
@@ -561,9 +565,9 @@ def build_parser():
 
     d = sub.add_parser("predict", help="score the sections of ROI boxes")
     d.add_argument("--weights", required=True)
-    d.add_argument("--source", default=str(root / "images"))
+    d.add_argument("--source", default=str(IMAGES))
     d.add_argument("--rois", help="boxes.csv | detections.csv | sections.csv; images without ROIs there "
-                                  "(or no file) are detected with --roi-weights, and skipped if none are found")
+                                  "(or no fIMAGESed with --roi-weights, and skipped if none are found")
     d.add_argument("--roi-weights", default="models/roi_det_v3.pt",
                    help="train_det.py ROI model used when --rois is not given")
     d.add_argument("--roi-imgsz", type=int, default=1024)

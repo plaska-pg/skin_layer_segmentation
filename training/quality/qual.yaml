@@ -3,9 +3,8 @@
 # Inference: base_config.yaml quality_weights / quality_sections (= predict.sections here).
 
 train:
-  sections_csv: datasets/roi_follicle/sections.csv   # rated with training/annotate_boxes.py (key r)
-  source: datasets/roi_follicle/images
-  exclude: datasets/roi_follicle/excluded.txt
+  sections_csv: datasets/annotations/qc/sections.csv   # rated with training/annotate_qc_boxes.py (key r)
+  exclude: datasets/annotations/qc/excluded.txt
   max_side: 1024
   arch: resnet18
   init: imagenet
@@ -19,7 +18,7 @@ train:
 
 predict:
   weights: models/qual_v2.pt
-  source: datasets/roi_follicle/images
+  source: datasets/images
   roi_weights: models/roi_det_v3.pt
   roi_imgsz: 1024
   roi_max_side: 1024

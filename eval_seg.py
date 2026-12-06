@@ -24,7 +24,8 @@ import yaml
 from config import CONFIG
 from measurement import _rasterise
 from postprocess import erode_dilate, kernel_px
-from predict import IMAGE_EXTS, TTA_OPS, load_model, pick_device, predict_mask_safe
+from predict import TTA_OPS, load_model, pick_device, predict_mask_safe
+from training.datasets import Registry
 
 _PREDICT_CFG = CONFIG.get("predict", {})
 TOLERANCES_UM = (1.0, 2.0, 4.0)
@@ -83,7 +84,7 @@ def summarise(acc: dict) -> dict:
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default=_PREDICT_CFG.get("weights", "models/3cls_best_v8_e.pt"))
-    ap.add_argument("--data", default="datasets/seg_finetune")
+    ap.add_argument("--data", default="datasets/annotations/seg", help="label folder with data.yaml")
     ap.add_argument("--split", default="val")
     ap.add_argument("--device", default=_PREDICT_CFG.get("device", "auto"))
     ap.add_argument("--reference-um-per-px", type=float, default=_PREDICT_CFG.get("reference_um_per_px", 0.645))
@@ -99,7 +100,7 @@ def main():
     data = Path(args.data)
     names_y = yaml.safe_load((data / "data.yaml").read_text())["names"]
     gt_names = [names_y[i] for i in sorted(names_y)] if isinstance(names_y, dict) else list(names_y)
-    calib = json.loads((data / "scale_calibration.json").read_text())["images"]
+    reg = Registry()
 
     device = pick_device(args.device)
     model, names, _ = load_model(args.weights, device)
@@ -113,16 +114,16 @@ def main():
         settings[f"morph {m}"] = [float(v) for v in m.split(",")]
     acc = {(s, n): {} for s in settings for n in names}
 
-    files = sorted(p for p in (data / "images" / args.split).iterdir() if p.suffix.lower() in IMAGE_EXTS)
+    files = reg.primary([p for p in reg.files("seg", args.split) if (data / f"{p.stem}.txt").exists()])
     if args.limit:
         files = files[:args.limit]
     for p in files:
-        mpp = calib.get(p.stem)
+        mpp = reg.um_per_px(p.name)
         if mpp is None:
-            print(f"{p.name}: no um_per_px in scale_calibration.json, skipping")
+            print(f"{p.name}: no um_per_px in the dataset registry, skipping")
             continue
         img = cv2.imread(str(p))
-        gt = gt_to_model[_rasterise(data / "labels" / args.split / f"{p.stem}.txt", *img.shape[:2])]
+        gt = gt_to_model[_rasterise(data / f"{p.stem}.txt", *img.shape[:2])]
         pred = predict_mask_safe(model, img, device, mpp / args.reference_um_per_px, name=p.name, tile=args.tile,
                                  tta=args.tta)
         if device.type == "cuda":
@@ -148,6 +149,7 @@ def main():
     for k, r in rows.items():
         print(f"{k:<32}" + "".join(f"{r[c]:>11.3f}" for c in cols))
     if args.json_out:
+        Path(args.json_out).parent.mkdir(parents=True, exist_ok=True)
         Path(args.json_out).write_text(json.dumps(rows, indent=2))
 
 

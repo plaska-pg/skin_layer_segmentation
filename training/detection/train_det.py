@@ -2,7 +2,7 @@
 """
 train_det.py -- YOLO oriented-bounding-box (OBB) detectors for ROIs and hair follicles on whole-slide exports.
 
-    python training/annotate_boxes.py                            # annotate; quitting rebuilds datasets/roi_follicle/yolo_det
+    python training/annotate_qc_boxes.py                         # annotate; quitting rebuilds datasets/derived/yolo_det
     python training/detection/train_det.py train --target roi   # roi.yaml -> runs/det/roi/train*/weights/best.pt
     python training/detection/train_det.py train --target follicle --name f5 --epochs 200
     python training/detection/train_det.py predict --target roi --source <slides>
@@ -31,6 +31,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root, for running this file as a script
 from training.annotate_qc_boxes import list_images  # noqa: E402
 from training.config_utils import apply_config  # noqa: E402
+from training.datasets import yolo_yaml  # noqa: E402
 from training.detection.follicle_tiles import detect_tiled, load_calibration, resize, tile_scale  # noqa: E402
 
 TARGETS = ("roi", "follicle")
@@ -54,9 +55,10 @@ def cmd_train(a):
     from ultralytics import YOLO
 
     data = Path(a.data)
-    data = (data if data.suffix in (".yaml", ".yml") else data / "data.yaml").resolve()
+    data = data if data.suffix in (".yaml", ".yml") else data / "data.yaml"
     if not data.exists():
         raise SystemExit(f"{data} not found; build it with: python training/annotate_qc_boxes.py --prepare-only")
+    data = yolo_yaml(data)
     meta = yaml.safe_load(data.read_text())
     if "tile" in meta and a.imgsz != meta["tile"]:
         raise SystemExit(f"--imgsz {a.imgsz} must equal the tile size of {data} ({meta['tile']})")
@@ -128,8 +130,8 @@ def build_parser():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    t = sub.add_parser("train", help="train a YOLO-OBB detector on the dataset built by annotate_boxes.py")
-    t.add_argument("--data", default="datasets/roi_follicle/yolo_det")
+    t = sub.add_parser("train", help="train a YOLO-OBB detector on the dataset built by annotate_qc_boxes.py")
+    t.add_argument("--data", default="datasets/derived/yolo_det")
     t.add_argument("--model", default="models/init/yolo11n-obb.pt", help="pretrained YOLO-OBB weights, e.g. yolo11n-obb.pt | yolo11s-obb.pt")
     t.add_argument("--imgsz", type=int, default=1024)
     t.add_argument("--epochs", type=int, default=150)

@@ -54,14 +54,15 @@ def remeasure(name: str, rgb, w: int, h: int, um_per_px: float, k: int, label: s
     os.utime(src, (last_modified_ms / 1000, last_modified_ms / 1000))
     class_index = {n: i + 1 for i, n in enumerate(names)}
     tissue = round(tissue_area_um2(bgr, um_per_px), 2)
+    # handed over in lists so remeasure_labels can free them once rotated
+    bgr, mask = [bgr], [mask]
     res = postprocess.remeasure_labels(bgr, mask, class_index, um_per_px,
                                        lateral_clip_frac or postprocess.LATERAL_CLIP_FRAC, source_path=src, k=k)
-    del mask
     if res is None:
         return json.dumps({"row": None, "tissue": tissue, "columns": CSV_COLUMNS, "outputs": []})
     row_extra, panel, corrected = res
     postprocess.imwrite_jpg(OUT / "measurement.jpg", panel, 90)
-    del bgr, panel
+    del panel
     old = cv2.imdecode(np.frombuffer(steps.to_py(), np.uint8), cv2.IMREAD_COLOR) if steps is not None else None
     postprocess.imwrite_jpg(OUT / "steps.jpg", _append_pane(old, corrected), 90)
     return json.dumps({"row": row_extra, "tissue": tissue, "columns": CSV_COLUMNS,

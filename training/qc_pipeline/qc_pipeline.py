@@ -39,6 +39,7 @@ follicle_areas.csv. Compare training changes with cv rather than the single val 
 
 import argparse
 import csv
+import functools
 import json
 import shutil
 import sys
@@ -50,11 +51,12 @@ import numpy as np
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root, for running this file as a script
-from training.annotate_qc_boxes import (CSV_HEADER, ROI_CLASS, axis_t, list_images, load_csv,  # noqa: E402
-                                     load_excluded, load_scaled, slide_key)
+from training.annotate_qc_boxes import (CSV_HEADER, ROI_CLASS, axis_t, load_csv,  # noqa: E402
+                                     load_excluded, load_scaled)
 from training.config_utils import load_yaml  # noqa: E402
+from training.datasets import Registry, yolo_yaml  # noqa: E402
 from training.detection import train_det  # noqa: E402
-from training.detection.follicle_tiles import detect_tiled, detect_whole, load_calibration, resize, tile_scale  # noqa: E402
+from training.detection.follicle_tiles import detect_tiled, detect_whole, resize, tile_scale  # noqa: E402
 from training.quality import train_qual  # noqa: E402
 from postprocess import pad_obb  # noqa: E402
 
@@ -94,11 +96,18 @@ def tool_args(parser, argv, overrides, section):
     return a
 
 
+@functools.lru_cache(maxsize=None)
+def registry():
+    return Registry()
+
+
+def slide(name):
+    return registry().subject(name)
+
+
 def val_slides(cfg):
-    folder = Path(cfg["data"]["dataset"]) / "images" / "val"
-    if not folder.is_dir():
-        raise SystemExit(f"{folder} not found; build it with: python training/annotate_boxes.py --prepare-only")
-    return sorted({slide_key(p.stem) for p in folder.iterdir()})
+    excluded = load_excluded(cfg["data"]["exclude"])
+    return sorted({slide(p.name) for p in registry().files("qc", "val") if p.name not in excluded})
 
 
 def rated_rows(cfg):
@@ -191,7 +200,7 @@ def yolo_class_metrics(model, cls, det, data: Path, out: Path, name):
     if dict(model.names) != names:
         print(f"model classes {model.names} differ from {data} {names}; {cls} YOLO metrics skipped", flush=True)
         return {}
-    m = model.val(data=str(data), split="val", imgsz=det.imgsz, batch=det.batch, device=det.device,
+    m = model.val(data=str(yolo_yaml(data)), split="val", imgsz=det.imgsz, batch=det.batch, device=det.device,
                   project=str(out.resolve()), name=name, exist_ok=True, verbose=False)
     cid = next(k for k, v in names.items() if v == cls)
     if cid not in m.box.ap_class_index:
@@ -259,7 +268,7 @@ def cmd_train(cfg, a):
             t = tool_args(train_qual.build_parser(), ["train"], cfg["qual"], "qual")
             if t.no_final or not t.folds:
                 raise SystemExit("the pipeline needs qual.folds > 0 (eval uses the fold models) and the final model")
-            t.sections_csv, t.source, t.exclude, t.max_side = d["sections"], d["images"], d["exclude"], d["max_side"]
+            t.sections_csv, t.exclude, t.max_side = d["sections"], d["exclude"], d["max_side"]
             t.project, t.name = str(out), "qual"
             train_qual.cmd_train(t)
             copy_to_models(out / "qual" / "final" / "best.pt", f"{a.name}_qual_best.pt")
@@ -295,16 +304,16 @@ def cmd_eval(cfg, a):
     vs = set(val_slides(cfg))
     if set(man.get("val_slides", [])) != vs:
         print(f"WARNING: the val split of {cfg['data']['dataset']} changed since the ROI model was registered "
-              "(annotate_boxes.py re-splits when slides are added); ROI metrics may include its training slides")
+              "(the registry split changed); ROI metrics may include its training slides")
     ev = cfg["eval"]
     out = run / a.out_name
     (out / "overlays").mkdir(parents=True, exist_ok=True)
-    gt = {n: bs for n, bs in class_boxes(cfg, ROI_CLASS).items() if slide_key(Path(n).stem) in vs}
-    paths = [p for p in list_images(Path(cfg["data"]["images"])) if p.name in gt]
+    gt = {n: bs for n, bs in class_boxes(cfg, ROI_CLASS).items() if slide(n) in vs}
+    paths = registry().primary([p for p in registry().files("qc") if p.name in gt])
     if not paths:
         raise SystemExit("no val images with annotated ROIs")
     gt = {p_.name: gt[p_.name] for p_ in paths}
-    print(f"{len(paths)} val images from {len({slide_key(p.stem) for p in paths})} slides", flush=True)
+    print(f"{len(paths)} val images from {len({slide(p.name) for p in paths})} slides", flush=True)
 
     p, det = predict_args(cfg, man, device=cfg["roi"].get("device"))
     yolo = yolo_class_metrics(YOLO(man["roi_weights"]), ROI_CLASS, det, Path(cfg["data"]["dataset"]) / "data.yaml",
@@ -328,7 +337,7 @@ def cmd_eval(cfg, a):
     rows = []
     for path in paths:
         name, rs = path.name, rated.get(path.name, [])
-        fold = fold_of.get(slide_key(path.stem))
+        fold = fold_of.get(slide(path.name))
         if fold is None or not rs:
             continue
         if fold not in models:
@@ -371,7 +380,7 @@ def cmd_eval(cfg, a):
     end2end = section_metrics([r[3] for r in covered], [r[9] for r in covered], [r[10] for r in covered])
     end2end["coverage"] = round(len(covered) / max(1, len(rows)), 4)
     oracle_cov = section_metrics([r[3] for r in covered], [r[4] for r in covered], [r[5] for r in covered])
-    summary = {"run": run.as_posix(), "val_slides": sorted({slide_key(p_.stem) for p_ in paths}),
+    summary = {"run": run.as_posix(), "val_slides": sorted({slide(p_.name) for p_ in paths}),
                "roi": {"yolo": yolo, "matching": matching}, "oracle": oracle,
                "oracle_on_covered": oracle_cov, "e2e": end2end}
     if follicle:
@@ -391,10 +400,10 @@ def cmd_eval(cfg, a):
 
 
 def annotated_images(cfg):
-    """Slides in data.images with at least one box in data.boxes, excluded ones dropped."""
+    """Registered qc images with at least one box in data.boxes, excluded ones dropped."""
     excluded = load_excluded(cfg["data"]["exclude"])
     boxes = {n for n, bs in load_csv(Path(cfg["data"]["boxes"])).items() if bs and n not in excluded}
-    return [p for p in list_images(Path(cfg["data"]["images"])) if p.name in boxes]
+    return registry().primary([p for p in registry().files("qc") if p.name in boxes])
 
 
 def follicle_data(cfg, model):
@@ -435,13 +444,13 @@ def area_summary(rows):
 def detect_follicles_on(cfg, model, det, paths, out: Path):
     """Detect follicles on whole slides (tiled at the weights' um/px, else downscaled to data.max_side).
     Returns ({image: annotated boxes}, {image: [{box, conf}]}, per-slide mask-area rows)."""
-    ev, calibration, scale = cfg["eval"], load_calibration(cfg["data"]["calibration"]), tile_scale(model)
+    ev, scale = cfg["eval"], tile_scale(model)
     fol, rois = class_boxes(cfg, FOLLICLE_CLASS), class_boxes(cfg, ROI_CLASS)
     gt, dets, area_rows = {}, {}, []
     for path in paths:
-        upp = calibration.get(path.name)
+        upp = registry().um_per_px(path.name)
         if scale and upp is None:
-            print(f"  {path.name}: no um/px in {cfg['data']['calibration']}; skipped", flush=True)
+            print(f"  {path.name}: no um/px in the dataset registry; skipped", flush=True)
             continue
         img = cv2.imread(str(path), cv2.IMREAD_COLOR)
         if scale:
@@ -488,7 +497,7 @@ def eval_follicles(cfg, man, vs, out: Path):
     model = YOLO(man["follicle_weights"])
     yolo = yolo_class_metrics(model, FOLLICLE_CLASS, det, follicle_data(cfg, model), out, "follicle_val")
 
-    paths = [p for p in annotated_images(cfg) if slide_key(p.stem) in vs]
+    paths = [p for p in annotated_images(cfg) if slide(p.name) in vs]
     gt, dets, area_rows = detect_follicles_on(cfg, model, det, paths, out)
     _, rows, matching = match_detections(gt, dets, ev["follicle_iou"], ev["follicle_conf"])
     write_matches(out / "follicle_matches.csv", "follicle", rows)
@@ -528,7 +537,7 @@ def cmd_cv(cfg, a):
         print(f"\n==== fold {k}: evaluating {weights}", flush=True)
         model = YOLO(weights)
         yolo = yolo_class_metrics(model, FOLLICLE_CLASS, det, ds / f"fold{k}.yaml", out, f"fold{k}_val")
-        paths = [p for p in images if fold_of.get(slide_key(p.stem)) == k]
+        paths = [p for p in images if fold_of.get(slide(p.name)) == k]
         gt, dets, area_rows = detect_follicles_on(cfg, model, det, paths, out)
         _, _, matching = match_detections(gt, dets, ev["follicle_iou"], ev["follicle_conf"])
         per_fold[k] = {"images": len(gt), "yolo": yolo, "matching": matching, "area": area_summary(area_rows)}

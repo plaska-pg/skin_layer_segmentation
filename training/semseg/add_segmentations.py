@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 """
-add_segmentations.py -- draw SC / Epidermis / gland polygons into the existing YOLO-seg dataset
-(datasets/seg_finetune).
+add_segmentations.py -- draw SC / Epidermis / gland polygons for the segmentation images of the shared
+dataset (images in datasets/images, registered in datasets/registry.csv; labels in datasets/annotations/seg).
 
     python training/semseg/add_segmentations.py                     # annotate glands in the dataset
     python training/semseg/add_segmentations.py --cls SC            # start with the SC class active
-    python training/semseg/add_segmentations.py --add new_imgs --um-per-px 0.645    # copy new images in first (to --split)
+    python training/semseg/add_segmentations.py --add new_imgs --um-per-px 0.645    # register new images first
     python training/semseg/add_segmentations.py --add a.png b.png --split val --start a
     python training/semseg/add_segmentations.py --source MDE-TIFF   # correct predict.py output, a = accept
     python training/semseg/add_segmentations.py --source MDE-TIFF --labels postprocessed --preds runs/pred_mde
 
 Import mode (--source): images of --source with a predict.py segmentation in --preds and not yet in
 the dataset are opened with their predicted polygons. Nothing is written to --source / --preds; Accept
-(button / a) copies the image into images/<split>, writes its labels and um_per_px, and moves on.
-Without --split, a subject (name up to the first '.') keeps its split if already in the dataset,
-else ~--val-frac of subjects go to val. Edits of images that were not accepted are discarded.
+(button / a) copies the image into datasets/images, registers it (um_per_px, and rot_k from where its SC
+lies relative to the epidermis) and writes its labels. The split is the subject's split in the registry
+(shared with every task), else --split, else ~--val-frac of new subjects go to val. Edits of images that
+were not accepted are discarded.
 
 The active class is filled and editable; the other classes are shown as outlines. Lines of classes
 other than SC / Epidermis / gland are written back unchanged. A class missing from data.yaml names
-is appended on the first save that contains one. An image present in both train and val gets the
-same polygons in both label files.
+is appended on the first save that contains one.
 
 Mouse: left-click = add vertex | left-drag = trace freehand | click first vertex = close polygon
     (a closed polygon is added to the active class, merged with the active-class polygons it overlaps)
@@ -43,10 +43,8 @@ Keys:  1 / 2 / 3 = SC / Epidermis / gland   Tab = next class
 """
 
 import argparse
-import hashlib
-import json
 import math
-import shutil
+import sys
 from pathlib import Path
 
 import cv2
@@ -106,49 +104,32 @@ def register_classes(data_yaml: Path, ids, used):
 
 
 def add_images(a, root: Path):
-    """Copy --add images into images/<split>, create empty label files, record --um-per-px."""
+    """Copy --add images into the shared image store, register them for seg, create empty label files."""
+    from training.datasets import Registry
+
+    reg = Registry()
     files = []
     for s in a.add:
         p = Path(s)
         files += sorted(p.iterdir()) if p.is_dir() else [p]
-    calib_path = root / "scale_calibration.json"
-    calib = json.loads(calib_path.read_text()) if calib_path.exists() else {}
     for p in files:
         if not p.is_file() or p.suffix.lower() not in EXTS:
             print(f"skipping {p} (not a {'/'.join(sorted(EXTS))} file)")
             continue
-        dst = root / "images" / a.split / p.name
-        if dst.exists():
-            print(f"already in dataset: {dst}")
-        else:
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(p, dst)
-            print(f"added {dst}")
-        lbl = root / "labels" / a.split / f"{p.stem}.txt"
+        dst = reg.add(p, tasks=["seg"], um_per_px=a.um_per_px, origin="add_segmentations", split=a.split)
+        print(f"registered {dst.name} ({reg.split(dst.name)})")
+        lbl = root / f"{p.stem}.txt"
         lbl.parent.mkdir(parents=True, exist_ok=True)
         lbl.touch(exist_ok=True)
-        if a.um_per_px:
-            calib.setdefault("images", {})[p.stem] = a.um_per_px
-        elif p.stem not in calib.get("images", {}):
-            print(f"  warning: {p.stem} has no um_per_px in {calib_path.name}; pass --um-per-px")
-    if a.um_per_px:
-        calib_path.write_text(json.dumps(calib, indent=2) + "\n")
+        if reg.um_per_px(dst.name) is None:
+            print(f"  warning: {dst.name} has no um_per_px in the registry; pass --um-per-px")
 
 
 def list_entries(root: Path):
-    """{stem: {"img": first image found, "labels": [label path in every split holding the image]}}."""
-    entries = {}
-    for split in SPLITS:
-        d = root / "images" / split
-        if not d.is_dir():
-            continue
-        for p in sorted(d.iterdir()):
-            if p.suffix.lower() in EXTS:
-                e = entries.setdefault(p.stem, {"img": p, "labels": []})
-                lbl = root / "labels" / split / f"{p.stem}.txt"
-                if lbl not in e["labels"]:
-                    e["labels"].append(lbl)
-    return entries
+    """{stem: {"img": image in the store, "labels": [label path]}} for the registry's seg images."""
+    from training.datasets import Registry
+
+    return {p.stem: {"img": p, "labels": [root / f"{p.stem}.txt"]} for p in Registry().files("seg")}
 
 
 def read_run_config(preds: Path):
@@ -189,24 +170,6 @@ def list_import_entries(src: Path, preds: Path, kind: str, skip):
     print(f"{len(entries)} images to correct from {src} ({in_dataset} already in dataset, "
           f"{no_pred} without a {kind} prediction)", flush=True)
     return entries
-
-
-def subject(stem):
-    """Slide/subject id shared by e.g. mde112f.svs and mde112f.svs_1, so they land in the same split."""
-    return stem.split(".")[0]
-
-
-def auto_split(subj, val_frac):
-    return "val" if int(hashlib.md5(subj.encode()).hexdigest(), 16) % 1000 < val_frac * 1000 else "train"
-
-
-def record_um_per_px(root: Path, stem, um, ref):
-    p = root / "scale_calibration.json"
-    calib = json.loads(p.read_text()) if p.exists() else {}
-    if ref:
-        calib.setdefault("reference_um_per_px", ref)
-    calib.setdefault("images", {})[stem] = um
-    p.write_text(json.dumps(calib, indent=2) + "\n")
 
 
 def line_class(line):
@@ -311,40 +274,22 @@ class Annotator:
         self.imported = getattr(args, "source", None) is not None
         self.ids = class_ids(root / "data.yaml")
         self.names = {v: k for k, v in self.ids.items()}
+        pred_names = None
         if self.imported:
             dataset = list_entries(root)
-            self.subject_split = {}
-            for stem, e in dataset.items():
-                self.subject_split.setdefault(subject(stem), e["labels"][0].parent.name)
             self.split, self.val_frac = args.split, args.val_frac
-            pred_names, self.pred_um, self.um_default, self.ref_um = read_run_config(args.preds)
+            pred_names, self.pred_um, self.um_default, _ = read_run_config(args.preds)
             self.um_override = args.um_per_px
-            self.entries = list_import_entries(args.source, args.preds, args.labels, set(dataset))
+            labelled = {s for s, e in dataset.items() if e["labels"][0].exists() and e["labels"][0].stat().st_size}
+            self.entries = list_import_entries(args.source, args.preds, args.labels, labelled)
         else:
             self.entries = list_entries(root)
         self.stems = sorted(self.entries)
-        if not self.stems:
-            raise SystemExit("no images to correct" if self.imported else f"no images found in {root / 'images'}")
+        if not self.stems and not getattr(args, "allow_empty", False):
+            raise SystemExit("no images to correct" if self.imported else "no seg images in datasets/registry.csv")
         self.active = args.cls
         self.W, self.H = (int(v) for v in args.win.lower().split("x"))
-        self.polys = {}  # stem -> {class id: [normalised (N, 2) polygons]}
-        self.other = {}  # label path -> lines of non-editable classes, written back verbatim
-        for stem, e in self.entries.items():
-            self.polys[stem] = {k: [] for k in self.names}
-            if self.imported:
-                for l in e["pred"]:
-                    c = line_class(l) if l.strip() else None
-                    name = pred_names[c] if c is not None and c < len(pred_names) else None
-                    if name in CLASSES:
-                        self.polys[stem][self.ids[name]].append(parse_poly(l))
-            for lbl in e["labels"]:
-                lines = [l for l in (lbl.read_text().splitlines() if lbl.exists() else []) if l.strip()]
-                self.other[lbl] = [l for l in lines if line_class(l) not in self.names]
-                # editable polygons come from the first split's label file that has any
-                if not any(self.polys[stem].values()):
-                    for l in lines:
-                        if line_class(l) in self.names:
-                            self.polys[stem][line_class(l)].append(parse_poly(l))
+        self.read_labels(pred_names)
         self.history = {}
         self.changed = set()
         gap, x = 8, self.W
@@ -378,6 +323,31 @@ class Annotator:
     def aid(self):
         return self.ids[self.active]
 
+    def read_labels(self, pred_names=None):
+        """Editable polygons of every entry: its predictions (import mode), else its label file."""
+        self.polys = {}  # stem -> {class id: [normalised (N, 2) polygons]}
+        self.other = {}  # label path -> lines of non-editable classes, written back verbatim
+        for stem, e in self.entries.items():
+            self.polys[stem] = {k: [] for k in self.names}
+            for l in e.get("pred", []):
+                c = line_class(l) if l.strip() else None
+                name = pred_names[c] if c is not None and c < len(pred_names) else None
+                if name in CLASSES:
+                    self.polys[stem][self.ids[name]].append(parse_poly(l))
+            for lbl in e["labels"]:
+                lines = [l for l in (lbl.read_text().splitlines() if lbl.exists() else []) if l.strip()]
+                self.other[lbl] = [l for l in lines if line_class(l) not in self.names]
+                if not any(self.polys[stem].values()):
+                    for l in lines:
+                        if line_class(l) in self.names:
+                            self.polys[stem][line_class(l)].append(parse_poly(l))
+
+    def read_image(self, p: Path):
+        img = cv2.imread(str(p), cv2.IMREAD_COLOR)
+        if img is None:
+            raise SystemExit(f"could not read {p}")
+        return img
+
     def color(self, cls_id):
         name = self.names.get(cls_id)
         return CLASS_COLORS[name] if name in CLASS_COLORS else LAYER_COLORS[cls_id % len(LAYER_COLORS)]
@@ -396,9 +366,7 @@ class Annotator:
         stem = self.stems[self.i]
         p = self.entries[stem]["img"]
         print(f"loading [{self.i + 1}/{len(self.stems)}] {p.name} ...", flush=True)
-        img = cv2.imread(str(p), cv2.IMREAD_COLOR)
-        if img is None:
-            raise SystemExit(f"could not read {p}")
+        img = self.read_image(p)
         self.ih, self.iw = img.shape[:2]
         labels = self.entries[stem]["labels"]
         self.layers = [(line_class(l), parse_poly(l)) for l in self.other[labels[0]]] if labels else []
@@ -729,31 +697,41 @@ class Annotator:
             print(f"saved {counts} for {stem}", flush=True)
 
     def accept(self):
-        """Copy the current imported image + its polygons into the dataset, then go to the next image."""
+        """Copy the current imported image into the shared store, register it, write its polygons, go on."""
+        from training.datasets import IMAGES, Registry, auto_split, rot_k_from_polys
+
         stem = self.stems[self.i]
         e = self.entries[stem]
         if not e["labels"]:
-            subj = subject(stem)
-            split = self.split or self.subject_split.get(subj) or auto_split(subj, self.val_frac)
-            self.subject_split.setdefault(subj, split)
-            svs = e["img"].suffix.lower() == ".svs"
-            # the trainer doesn't read .svs, so store it as a lossless .tif
-            dst = self.root / "images" / split / (f"{stem}.tif" if svs else e["img"].name)
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if not dst.exists():
-                if svs:
-                    cv2.imwrite(str(dst), self.pyr[0])
-                else:
-                    shutil.copy2(e["img"], dst)
-            lbl = self.root / "labels" / split / f"{stem}.txt"
+            reg = Registry()
+            # a new .svs is stored as a lossless .tif; one already in the store is registered as is
+            svs = e["img"].suffix.lower() == ".svs" and e["img"].name not in reg.rows
+            name = f"{stem}.tif" if svs else e["img"].name
+            if (IMAGES / name).exists() and name not in reg.rows:
+                print(f"NOT accepted: {IMAGES / name} exists but is not registered", flush=True)
+                return
+            um = self.um_override or self.pred_um.get(stem) or self.um_default
+            polys = self.polys[stem]
+            k = rot_k_from_polys(polys[self.ids["SC"]], polys[self.ids["Epidermis"]], self.iw, self.ih)
+            subj = reg.subject(name)
+            have = reg.subject_split(subj)
+            if self.split and have and self.split != have:
+                print(f"NOT accepted: subject {subj!r} is already in {have}, not {self.split}", flush=True)
+                return
+            split = have or self.split or auto_split(subj, self.val_frac)
+            if svs:
+                IMAGES.mkdir(parents=True, exist_ok=True)
+                if not (IMAGES / name).exists():
+                    cv2.imwrite(str(IMAGES / name), self.pyr[0])
+                reg.register(name, ["seg"], um, k, "add_segmentations", split)
+            else:
+                reg.add(e["img"], ["seg"], um, k, "add_segmentations", split=split)
+            lbl = self.root / f"{stem}.txt"
             e["labels"] = [lbl]
             self.other[lbl] = []
-            um = self.um_override or self.pred_um.get(stem) or self.um_default
-            if um:
-                record_um_per_px(self.root, stem, um, self.ref_um)
-            else:
+            if not um:
                 print(f"  warning: no um_per_px known for {stem}; pass --um-per-px", flush=True)
-            print(f"accepted {stem} -> {split}", flush=True)
+            print(f"accepted {stem} -> {reg.split(name)} (rot_k {k})", flush=True)
         self.changed.add(stem)
         self.save()
         self.go(1)
@@ -896,71 +874,77 @@ class Annotator:
                 break
             if k == -1:
                 continue
-            if k == 27 and self.points:
-                self.points, self.strokes, self.tracing = [], [], False
-            elif k == ENTER and self.points:
-                self.close_poly()
-            elif k == 27 and self.edit_mode:
-                self.act("edit")
-            elif k == 27 and self.cut_mode:
-                self.act("cut")
-            elif k == 27 and self.nudge_mode:
-                self.act("nudge")
-            elif k in (ord("q"), 27):
+            if self.key(k):
                 break
-            elif k in (ord("n"), 32, KEY_RIGHT):
-                self.act("next")
-            elif k in (ord("p"), KEY_LEFT):
-                self.act("prev")
-            elif k in (ord("u"), CTRL_Z):
-                self.act("undo")
-            elif ord("1") <= k < ord("1") + len(CLASSES):
-                self.active = CLASSES[k - ord("1")]
-            elif k == TAB:
-                self.act("class")
-            elif k == ord("g"):
-                self.act("pan")
-            elif k == ord("e"):
-                self.act("edit")
-            elif k == ord("c"):
-                self.act("cut")
-            elif k == ord("m"):
-                self.act("nudge")
-            elif k in (ord("["), ord("]")):
-                self.resize_brush(1.2 if k == ord("]") else 1 / 1.2)
-            elif k in (KEY_DEL, BACKSPACE) and self.edit_mode:
-                self.delete_vertex(self.vertex_at(*self.mouse))
-            elif k == ord("x"):
-                self.delete_under_cursor()
-            elif k == ord("f"):
-                self.fit()
-            elif k == ord("h"):
-                self.show_layers = not self.show_layers
-            elif k in (ord("+"), ord("=")):
-                self.zoom(1.25, self.W / 2, self.H / 2)
-            elif k == ord("-"):
-                self.zoom(0.8, self.W / 2, self.H / 2)
-            elif k == ord("s"):
-                self.save()
-            elif k == ord("a") and self.imported:
-                self.act("accept")
-            self.dirty = True
         self.save()
         if self.changed:
             print(f"discarded edits of {len(self.changed)} image(s) that were not accepted: "
                   f"{', '.join(sorted(self.changed))}", flush=True)
         cv2.destroyAllWindows()
 
+    def key(self, k):
+        """Handle key k (cv2.waitKeyEx code); True = quit."""
+        if k == 27 and self.points:
+            self.points, self.strokes, self.tracing = [], [], False
+        elif k == ENTER and self.points:
+            self.close_poly()
+        elif k == 27 and self.edit_mode:
+            self.act("edit")
+        elif k == 27 and self.cut_mode:
+            self.act("cut")
+        elif k == 27 and self.nudge_mode:
+            self.act("nudge")
+        elif k in (ord("q"), 27):
+            return True
+        elif k in (ord("n"), 32, KEY_RIGHT):
+            self.act("next")
+        elif k in (ord("p"), KEY_LEFT):
+            self.act("prev")
+        elif k in (ord("u"), CTRL_Z):
+            self.act("undo")
+        elif ord("1") <= k < ord("1") + len(CLASSES):
+            self.active = CLASSES[k - ord("1")]
+        elif k == TAB:
+            self.act("class")
+        elif k == ord("g"):
+            self.act("pan")
+        elif k == ord("e"):
+            self.act("edit")
+        elif k == ord("c"):
+            self.act("cut")
+        elif k == ord("m"):
+            self.act("nudge")
+        elif k in (ord("["), ord("]")):
+            self.resize_brush(1.2 if k == ord("]") else 1 / 1.2)
+        elif k in (KEY_DEL, BACKSPACE) and self.edit_mode:
+            self.delete_vertex(self.vertex_at(*self.mouse))
+        elif k == ord("x"):
+            self.delete_under_cursor()
+        elif k == ord("f"):
+            self.fit()
+        elif k == ord("h"):
+            self.show_layers = not self.show_layers
+        elif k in (ord("+"), ord("=")):
+            self.zoom(1.25, self.W / 2, self.H / 2)
+        elif k == ord("-"):
+            self.zoom(0.8, self.W / 2, self.H / 2)
+        elif k == ord("s"):
+            self.save()
+        elif k == ord("a") and self.imported:
+            self.act("accept")
+        self.dirty = True
+        return False
+
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--dataset", default=str(Path(__file__).resolve().parents[2] / "datasets" / "seg_finetune"),
-                    help="YOLO-seg dataset (data.yaml, images/{train,val}, labels/{train,val}) edited in place")
+    ap.add_argument("--dataset", default=str(Path(__file__).resolve().parents[2] / "datasets" / "annotations" / "seg"),
+                    help="label folder (data.yaml, <stem>.txt) edited in place; images are the registry's seg images")
     ap.add_argument("--add", nargs="+", default=[], help="image files or folders to copy into the dataset first")
     ap.add_argument("--split", choices=SPLITS,
-                    help="split that --add images (default train) / accepted --source images (default auto) go to")
+                    help="split for new subjects (default auto); a subject already in the registry keeps its split")
     ap.add_argument("--um-per-px", type=float, help="scale of the --add / --source images, recorded in "
-                    "scale_calibration.json (--source default: from the predictions' run_config.yaml)")
+                    "datasets/registry.csv (--source default: from the predictions' run_config.yaml)")
     ap.add_argument("--source", help="image folder (or image) whose predict.py segmentations to correct; "
                     "accepted images are copied into --dataset")
     ap.add_argument("--preds", help="predict.py output folder for --source "
@@ -973,6 +957,7 @@ def main():
     ap.add_argument("--start", help="image stem to open first (default: first image without --cls polygons)")
     ap.add_argument("--win", default="1400x850", help="window size WxH; lower it for small screens")
     args = ap.parse_args()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))  # repo root, for training.datasets
     root = Path(args.dataset)
     if not (root / "data.yaml").exists():
         raise SystemExit(f"{root / 'data.yaml'} not found")
@@ -986,7 +971,6 @@ def main():
                    else args.source.parent / f"predicted_{args.source.stem}")
         args.preds = Path(args.preds) if args.preds else default
     if args.add:
-        args.split = args.split or "train"
         add_images(args, root)
     Annotator(args, root).run()
 

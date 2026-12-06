@@ -37,6 +37,16 @@ async def detect(infer, name: str, rot_bgr: np.ndarray, conf: float, max_side: i
     return obb.postprocess(raw, x.shape[2:], small_shape, f, conf, nc=raw.shape[1] - 5)
 
 
+async def detect_tiled(infer, name: str, rot_bgr: np.ndarray, um_per_px: float, scale: dict, conf: float):
+    """follicle_tiles.detect_tiled equivalent, for weights trained on tiles at a fixed um/px."""
+    tiles, f, small_hw = obb.tile_inputs(rot_bgr, um_per_px, scale)
+    raws = []
+    for _, _, x in tiles:
+        res = await infer(name, to_js(x.tobytes()), to_js(list(x.shape)))
+        raws.append(np.frombuffer(res.data.to_py(), np.float32).reshape(res.dims.to_py()))
+    return obb.merge_tiles(raws, tiles, f, small_hw, scale, conf, nc=raws[0].shape[1] - 5) if raws else []
+
+
 async def score(infer, rot_bgr: np.ndarray, rois, q: dict):
     """postprocess.score_sections equivalent: (scores, quads), tiles cut here, scored by quality.onnx."""
     tiles, quads = section_tiles(rot_bgr, rois, postprocess.QUALITY_SECTIONS, q["max_side"], q["imgsz"], q["mode"],
@@ -80,12 +90,13 @@ def _to_frame(path: Path, region) -> None:
 
 async def run(name: str, rgb, mask, w: int, h: int, um_per_px: float, k: int, last_modified_ms: float, infer,
               quality_json: str, folder_name: str = "", options_json: str = "{}", region_json: str = "null",
-              det_rgb=None, det_w: int = 0, det_h: int = 0) -> str:
+              det_rgb=None, det_w: int = 0, det_h: int = 0, follicle_json: str = "null") -> str:
     """rgb: (h, w, 3) RGB bytes; mask: (h, w) class indices; k: rotation correction; quality_json: the
     manifest's quality settings; options_json: {"roi", "follicle", "quality"} on/off (missing = base_config);
     region_json: [x0, y0, w, h, full_w, full_h] when rgb/mask are a crop of the image (labels are written in
     full-image coordinates), det_rgb: then the whole image downscaled to the detectors' max_side, which the
-    detectors and quality model see instead of the crop. Returns JSON {"row", "columns", "files"}; files (paths
+    detectors and quality model see instead of the crop. follicle_json: the manifest's follicle settings
+    (tile_scale = tiled weights). Returns JSON {"row", "columns", "files"}; files (paths
     relative to /out, raw/<stem>.txt = raw prediction labels) are left in /out."""
     stem = name.rsplit(".", 1)[0] if "." in name else name
     bgr = np.frombuffer(rgb.to_py(), np.uint8).reshape(h, w, 3)[..., ::-1].copy()
@@ -94,15 +105,20 @@ async def run(name: str, rgb, mask, w: int, h: int, um_per_px: float, k: int, la
     settings = {"rotation_k": k, "roi_enabled": on["roi"], "follicle_enabled": on["follicle"],
                 "quality_enabled": on["quality"]}
     region = json.loads(region_json)
+    det_um = um_per_px
     if region and det_rgb is not None:
         rot = postprocess.rotate_k(np.frombuffer(det_rgb.to_py(), np.uint8).reshape(det_h, det_w, 3)[..., ::-1], k)
         to_crop = lambda q: _det_to_crop(q, k, (det_w, det_h), region)  # noqa: E731
+        det_um = um_per_px * region[4] / det_w
     else:
         rot = postprocess.rotate_k(bgr, k)
         to_crop = None
+    follicle_scale = (json.loads(follicle_json) or {}).get("tile_scale")
     for det, (conf, max_side, imgsz) in DETECTORS.items():
         if on[det]:
-            settings[f"{det}s"] = await detect(infer, det, rot, conf, max_side, imgsz)
+            settings[f"{det}s"] = (await detect_tiled(infer, det, rot, det_um, follicle_scale, conf)
+                                   if det == "follicle" and follicle_scale
+                                   else await detect(infer, det, rot, conf, max_side, imgsz))
             print(f"{stem}: {det} detector: {len(settings[f'{det}s'])} boxes", flush=True)
     if on["quality"] and settings.get("rois"):
         settings["quality"] = await score(infer, rot, settings["rois"], json.loads(quality_json))
@@ -124,6 +140,8 @@ async def run(name: str, rgb, mask, w: int, h: int, um_per_px: float, k: int, la
         f.unlink()
     (OUT / "raw").mkdir(exist_ok=True)
     postprocess.write_yolo_labels(pred, CLASS_INDEX, OUT / "raw" / f"{stem}.txt")
+    # handed over in lists so process_image can free them once rotated
+    bgr, pred = [bgr], [pred]
     row = postprocess.process_image(stem, folder_name, bgr, pred, CLASS_INDEX, um_per_px, OUT, source_path=src,
                                     postprocess_config=settings, seg_path=OUT / f"{stem}.txt")
     del bgr, pred

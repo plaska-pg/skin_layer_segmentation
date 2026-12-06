@@ -43,7 +43,7 @@ jobs:
 
       - name: Assemble site
         run: |
-          mkdir -p _site/web/example _site/interface _site/runs/web _site/training/semseg
+          mkdir -p _site/web/example _site/interface _site/runs/web _site/training/semseg _site/training/detection
           cp web/index.html web/app.js web/style.css web/worker.js web/imaging.js web/svs.js web/svs_worker.js web/image_worker.js web/pipeline.py \
             web/obb.py web/review.py web/review_edit.py _site/web/
           cp -r web/example/. _site/web/example/
@@ -51,6 +51,7 @@ jobs:
           cp interface/seg_editor.js _site/interface/
           cp postprocess.py measurement.py config.py base_config.yaml _site/
           cp training/__init__.py training/qc_sections.py _site/training/
+          cp training/detection/__init__.py training/detection/follicle_tiles.py _site/training/detection/
           cp training/semseg/__init__.py training/semseg/add_segmentations.py _site/training/semseg/
           cp runs/web/seg.json runs/web/seg.onnx runs/web/rot.onnx runs/web/roi.onnx runs/web/follicle.onnx \
             runs/web/quality.onnx _site/runs/web/

@@ -2,3 +2,4 @@ names:
   0: SC
   1: Epidermis
   2: gland
+reference_um_per_px: 0.645
