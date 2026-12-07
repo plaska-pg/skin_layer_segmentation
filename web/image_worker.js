@@ -108,7 +108,7 @@ async function preview(img, maxSide, logs) {
 }
 
 // Run, non-.svs: decode, then everything the page needs before segmenting
-async function prepare({ id, file, um, scale, maxMP, postUm, rotSize, maxSide, dispSide }, report) {
+async function prepare({ id, file, um, scale, maxMP, postUm, maxWorkMP, rotSize, maxSide, dispSide }, report) {
   const logs = [];
   let t0 = performance.now();
   let img = await decode(file);
@@ -119,11 +119,11 @@ async function prepare({ id, file, um, scale, maxMP, postUm, rotSize, maxSide, d
   const sq = resize(img, rotSize, rotSize);
   const blob = await preview(img, maxSide, logs);
   const tw = Math.max(1, pyRound(iw * scale)), th = Math.max(1, pyRound(ih * scale));
-  const [ww, wh] = workSize(iw, ih, um, postUm);
+  const [ww, wh] = workSize(iw, ih, um, postUm, maxWorkMP);
   if (ww !== iw || wh !== ih) {
     t0 = performance.now();
     held = resize(img, ww, wh);
-    logs.push(`measuring at ${postUm} \u00b5m/px: ${ww} x ${wh} px, ${ms(t0)}`);
+    logs.push(`measuring at ${(um * iw / ww).toFixed(4)} \u00b5m/px: ${ww} x ${wh} px, ${ms(t0)}`);
   } else held = img;
   let net = img;
   if (scale !== 1 && (tw !== iw || th !== ih)) {
@@ -191,7 +191,7 @@ async function handle(data, report) {
   return source(data);
 }
 
-async function source({ id, op, file, maxSide, um, maxMP, postUm, rotSize, labelBox, cropMarginUm }) {
+async function source({ id, op, file, maxSide, um, maxMP, postUm, maxWorkMP, rotSize, labelBox, cropMarginUm }) {
   // .svs: read band by band straight to the needed sizes; other formats are decoded whole
   const svs = isSvs(file.name) ? await openSvs(file) : null;
   let img = svs ? null : await decode(file);
@@ -205,7 +205,7 @@ async function source({ id, op, file, maxSide, um, maxMP, postUm, rotSize, label
     return [{ id, iw, ih, blob }, []];
   }
   // re-measure input: 224 px square for the rotation model (if needed) + image at the measuring resolution
-  const [ww, wh] = workSize(iw, ih, um, postUm);
+  const [ww, wh] = workSize(iw, ih, um, postUm, maxWorkMP);
   let sq = null, work;
   if (svs) {
     ({ sq = null, work } = await readSvsScaled(svs, { work: [ww, wh], ...(rotSize ? { sq: [rotSize, rotSize] } : {}) }));

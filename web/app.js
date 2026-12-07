@@ -12,11 +12,10 @@ const { ort } = window;
 const $ = (id) => document.getElementById(id);
 // scans finer than POST_UM_PER_PX are measured at it (= predict.py work_um_per_px: ~3x faster, heights within ~1%)
 const MAX_POST_MP = 45, POST_UM_PER_PX = 0.4;
-// .svs are read straight to the measuring size; above this it would not fit in Pyodide
-const MAX_SVS_WORK_MP = 150;
 // above MAX_POST_MP the measuring image is cropped to the tissue (+ margin); a 153 MP image measured whole peaks
 // the measuring worker at ~3.3 GB of Pyodide's 4 GB (runs/web/test/big_x2.py)
 const CROP_MARGIN_UM = 200, MAX_MEASURE_MP = 140;
+const MAX_WORK_MP = MAX_MEASURE_MP;
 const WORKER_RECYCLE_MB = 1024;
 const EDITOR_MAX_SIDE = 4096, EDITOR_HEIGHT = 720;  // interface/seg_editor.py
 // longest side of the image shown on the Run page while it is processed
@@ -294,13 +293,12 @@ async function processFile(file, mpp, session, folderName = "", opts = readOptio
     if (svs) {
       ({ w: iw, h: ih } = svs);
       const tw = Math.max(1, pyRound(iw * scale)), th = Math.max(1, pyRound(ih * scale));
-      [ww, wh] = workSize(iw, ih, mpp, POST_UM_PER_PX);
+      [ww, wh] = workSize(iw, ih, mpp, POST_UM_PER_PX, MAX_WORK_MP);
       const svsMpp = ww === iw ? mpp : mpp * iw / ww;
       log(`${file.name}: ${iw} x ${ih} px, ${svs.mpp ? `${mpp} \u00b5m/px from its header`
         : `no \u00b5m/px in its header, using ${mpp}`}`);
-      if (ww * wh > MAX_SVS_WORK_MP * 1e6)
-        throw new Error(`${file.name} is too large for the browser (${(ww * wh / 1e6).toFixed(0)} MP at ` +
-          `${svsMpp.toFixed(3)} \u00b5m/px); use the desktop app`);
+      if (ww !== workSize(iw, ih, mpp, POST_UM_PER_PX)[0])
+        log(`${file.name}: reduced measurement resolution to ${svsMpp.toFixed(4)} \u00b5m/px to fit browser memory`);
       let sink = null;
       if (tiff && canCopyTiff(svs)) tiff.sink = sink = new TiffWriter(tiff.writable, iw, ih, svs.tw, svs.th);
       else if (tiff) {
@@ -319,7 +317,7 @@ async function processFile(file, mpp, session, folderName = "", opts = readOptio
       prep = await imageJob({ op: "hold", work, maxSide: EDITOR_MAX_SIDE, dispSide: DISPLAY_SIDE },
         [work.px.buffer], onPrep);
     } else {
-      prep = await imageJob({ op: "prepare", file, um: mpp, scale, maxMP: MAX_POST_MP, postUm: POST_UM_PER_PX,
+      prep = await imageJob({ op: "prepare", file, um: mpp, scale, maxMP: MAX_POST_MP, postUm: POST_UM_PER_PX, maxWorkMP: MAX_WORK_MP,
         rotSize: rs, maxSide: EDITOR_MAX_SIDE, dispSide: DISPLAY_SIDE }, [], onPrep);
       ({ iw, ih, ww, wh, net, sq } = prep);
     }
@@ -1683,7 +1681,7 @@ async function remeasureJob(d, label, job) {
     const um = d.info.files[d.stem]?.um_per_px || d.info.um_default || 1.0;
     // decoded off the page; the rotation comes from review_cache when the run saved it
     const needK = d.k == null;
-    const w = await imageJob({ op: "work", file, um, maxMP: MAX_POST_MP, postUm: POST_UM_PER_PX,
+    const w = await imageJob({ op: "work", file, um, maxMP: MAX_POST_MP, postUm: POST_UM_PER_PX, maxWorkMP: MAX_WORK_MP,
       rotSize: needK ? manifest.rotation.size : 0, labelBox: labelBounds(label), cropMarginUm: CROP_MARGIN_UM });
     if (needK) {
       if (!currentBackend) await prepareBackend();

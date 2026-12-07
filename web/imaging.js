@@ -122,10 +122,20 @@ export function resize(img, dw, dh) {
 }
 
 // image size measured at (= predict.py work_um_per_px / postprocess.work_size): finer scans are reduced to postUm
-export function workSize(w, h, um, postUm) {
-  if (!postUm || !um || um >= postUm * 0.99) return [w, h];
-  const s = um / postUm;
-  return [Math.max(1, pyRound(w * s)), Math.max(1, pyRound(h * s))];
+export function workSize(w, h, um, postUm, maxMP = 0) {
+  const s = !postUm || !um || um >= postUm * 0.99 ? 1 : um / postUm;
+  let ww = Math.max(1, pyRound(w * s)), wh = Math.max(1, pyRound(h * s));
+  const limit = Math.floor(maxMP * 1e6);
+  if (limit > 0 && ww * wh > limit) {
+    const scale = Math.sqrt(limit / (ww * wh));
+    ww = Math.max(1, Math.floor(ww * scale));
+    wh = Math.max(1, Math.floor(wh * scale));
+    if (ww * wh > limit) {
+      if (ww > wh) ww = Math.floor(limit / wh);
+      else wh = Math.floor(limit / ww);
+    }
+  }
+  return [ww, wh];
 }
 
 // Bounding box [x0, y0, w, h] of the tissue (HSV saturation > sat, as measurement.tissue_area_um2) plus any
