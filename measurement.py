@@ -701,14 +701,21 @@ def draw_measurement_panel(rotated_img, sc_mask, gl_mask, sc_stats, gl_stats,
 
    lines = [_fmt("SC", sc_stats), _fmt("Epidermal", gl_stats)]
    if gland_summary is not None:
-       lines.append(f"Glands (green): {gland_summary[0]}  mean size {gland_summary[1]:.0f} {unit}^2")
-   lines.append(f"EDJ tortuosity {gl_tortuosity:.2f}    "
-                f"\n black = EDJ ,red = SC spine , magenta = Epidermal spine")
+       lines.append(f"Glands: {gland_summary[0]}  mean size {gland_summary[1]:.0f} {unit}^2")
+   lines.append(f"EDJ tortuosity: {gl_tortuosity:.2f}")
+   legend = []
+   if gland_mask is not None:
+       legend.append(("Glands", CLASS_COLORS["gland"]))
+   if sides is not None:
+       legend.append(("EDJ", EDJ_COLOR))
+   if spines is not None:
+       legend.extend((f"{name} spine", SPINE_COLORS[name]) for name in ("SC", "Epidermal") if name in spines)
+   
    h, w = rotated_img.shape[:2]
    font_scale = max(0.5, w / 1800)          # caption size tracks the image width
    font_th = max(1, round(font_scale * 1.5))
    row_h = round(44 * font_scale)
-   pad = row_h * len(lines) + round(10 * font_scale)
+   pad = row_h * (len(lines) + len(legend)) + round(20 * font_scale)
    canvas = np.full((h + pad, w, 3), 255, np.uint8)
    # drawn straight into the canvas: no second full-size copy of a whole slide
    vis = overlay(rotated_img, masks, out=canvas[pad:])
@@ -732,6 +739,23 @@ def draw_measurement_panel(rotated_img, sc_mask, gl_mask, sc_stats, gl_stats,
        y = round(row_h * (i + 0.8))
        cv2.putText(canvas, txt, (round(8 * font_scale), y), cv2.FONT_HERSHEY_SIMPLEX,
                    font_scale, (20, 20, 20), font_th, cv2.LINE_AA)
+   if legend:
+       x = round(8 * font_scale)
+       box_top = row_h * len(lines)
+       sample_width = round(40 * font_scale)
+       text_x = x + round(60 * font_scale)
+       text_width = max(cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_th)[0][0]
+                        for label, _ in legend)
+       box_right = min(w - 1, text_x + text_width + round(10 * font_scale))
+       cv2.rectangle(canvas, (x, box_top), (box_right, pad - round(4 * font_scale)), (180, 180, 180), 1)
+       for i, (label, color) in enumerate(legend):
+           y = box_top + round(row_h * (i + 0.8))
+           line_y = y - round(6 * font_scale)
+           cv2.line(canvas, (x + round(10 * font_scale), line_y),
+                    (x + round(10 * font_scale) + sample_width, line_y),
+                    color, max(2, font_th * 2), cv2.LINE_AA)
+           cv2.putText(canvas, label, (text_x, y), cv2.FONT_HERSHEY_SIMPLEX,
+                       font_scale, (20, 20, 20), font_th, cv2.LINE_AA)
    return canvas
 
 

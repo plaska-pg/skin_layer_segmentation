@@ -291,18 +291,12 @@ then retrain:
 
 # so can choose to run predictions in the interface or use the most recent ones (pseudolable/r1) 
 
-
-
 the images are really slow to load when i am reviewing 
-
 
 retrain to make it better at lower resolutions
 
 to compare models: .\.venv\Scripts\python.exe eval_models.py
 
-to do: address web browser size limitation error
-
-why desktop inference and web inference produve different _measurment images
 
 remove advanced settings except for "resume" from web app
 
