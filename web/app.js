@@ -54,13 +54,14 @@ const modelBase = sameOrigin(new URLSearchParams(location.search).get("model") ?
 let manifest, measureWorker, editPy, currentBackend, toggleDefaultsApplied = false;
 const models = {}, modelUrls = {};
 const sessions = {};
-const state = { root: null, preds: [], pred: null, scope: "folder", busy: false, stop: false, modelsReady: false,
+const state = { root: null, preds: [], pred: null, scope: "folder", busy: false, stop: false, modelsReady: false, modelsLoading: true,
   page: "run" };
 const logLines = [];
 
 function setHeader(text, cls = "") {
   $("header-status").textContent = text;
   $("header-status").title = text;
+  $("header-loading").hidden = cls === "err" || !(text === "Loading models..." || text.startsWith("Downloading "));
   $("status-box").classList.toggle("err", cls === "err");
 }
 function log(line) {
@@ -261,7 +262,7 @@ async function prepareBackend() {
 
 function setBusy(busy) {
   $("run").disabled = busy || !state.root || !state.modelsReady;
-  $("run-dlg-wait").hidden = state.modelsReady;
+  $("run-dlg-wait").hidden = !state.modelsLoading;
   $("open-run").hidden = busy || !state.root;
   // the run writes into the current folder, so it can't change mid-run
   $("choose-folder").disabled = busy || !window.showDirectoryPicker;
@@ -2052,10 +2053,13 @@ async function init() {
       models[k] = await fetchBytes(modelUrls[k], `Downloading ${key} model`);
     }
     state.modelsReady = true;
+    state.modelsLoading = false;
     ensureEditPy();
     if (!state.busy) setHeader(idleHeader());
     setBusy(state.busy);
   } catch (e) {
+    state.modelsLoading = false;
+    setBusy(state.busy);
     showError(e);
   }
 }

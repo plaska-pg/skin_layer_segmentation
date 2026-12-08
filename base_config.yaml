@@ -14,7 +14,7 @@ predict:
   tile_batch: 4            # tiles per forward pass (lower if CUDA OOM; it falls back to 1, then CPU)
   fp16: true               # float16 autocast on CUDA (~2x faster segmentation)
   work_um_per_px: 0.4      # postprocess/measure finer scans downscaled to this um/px (0 = native; 0.4 is ~3x faster, heights within ~1%)
-  workers: 1 # which augmentation param controls the varying in img resolution? 
+  workers: 1 
 
 postprocess:
   # um, not raw px: native pixel size varies with scan resolution (e.g. 0.26 vs

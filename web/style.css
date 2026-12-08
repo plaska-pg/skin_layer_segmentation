@@ -49,6 +49,13 @@ main { flex: 1; min-height: 0; overflow: auto; padding: 1.25rem 2rem; }
   overflow: visible; }
 .status-box .status-text { flex: 1; min-width: 0; font-size: .85rem; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis; color: var(--on-navy-soft); }
+.loading-wheel { display: inline-block; flex: none; width: 1.25rem; height: 1.25rem; border: 3px solid currentColor;
+  border-right-color: transparent; border-radius: 50%; animation: loading-spin .8s linear infinite; }
+#header-loading { color: #fff; }
+.model-wait { display: flex; align-items: center; gap: .6rem; }
+.model-wait .loading-wheel { color: var(--primary); }
+@keyframes loading-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .loading-wheel { animation: none; } }
 .status-box.busy .status-text { color: var(--on-navy); }
 .status-box.err .status-text { color: #ff8a8a; }
 .status-box .progress { position: absolute; left: .5rem; right: .5rem; bottom: 0; height: 3px; margin: 0; }
